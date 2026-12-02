@@ -401,6 +401,165 @@ export function redactSecrets(input: string): string {
     );
 }
 
+const SHORT_SECRET_LEFT_DELIMITER_RE = /[\s"'`({\[=:,;<>|&]/;
+const SHORT_SECRET_RIGHT_DELIMITER_RE = /[\s"'`)}\]=:,;.!?<>|&]/;
+const EXISTING_REDACTED_SPAN_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/g;
+
+function hasSafeShortSecretLeftBoundary(
+  text: string,
+  start: number,
+  secret: string,
+  acceptedEnds: Set<number>
+): boolean {
+  if (start === 0) return true;
+  const firstChar = secret[0];
+  if (/\s/.test(firstChar)) return true;
+  const prevChar = text[start - 1];
+  if (/[A-Za-z0-9_]/.test(firstChar)) {
+    return !/[A-Za-z0-9_]/.test(prevChar);
+  }
+  if (SHORT_SECRET_LEFT_DELIMITER_RE.test(prevChar)) {
+    return true;
+  }
+  return acceptedEnds.has(start) && text.startsWith(secret, start - secret.length);
+}
+
+function hasSafeShortSecretRightBoundary(text: string, end: number, secret: string): boolean {
+  if (end === text.length) return true;
+  const lastChar = secret[secret.length - 1];
+  if (/\s/.test(lastChar)) return true;
+  const nextChar = text[end];
+  if (/[A-Za-z0-9_]/.test(lastChar)) {
+    return !/[A-Za-z0-9_]/.test(nextChar);
+  }
+  if (SHORT_SECRET_RIGHT_DELIMITER_RE.test(nextChar)) {
+    return true;
+  }
+  let lookEnd = end;
+  while (text.startsWith(secret, lookEnd)) {
+    lookEnd += secret.length;
+  }
+  if (lookEnd === end) return false;
+  return lookEnd === text.length || SHORT_SECRET_RIGHT_DELIMITER_RE.test(text[lookEnd]);
+}
+
+function isJsonPropertyKeyAt(text: string, start: number, end: number): boolean {
+  if (start <= 0 || end >= text.length) return false;
+  if (text[start - 1] !== '"' || text[end] !== '"') return false;
+  const beforeQuote = text.slice(Math.max(0, start - 32), start - 1);
+  const afterQuote = text.slice(end + 1, Math.min(text.length, end + 32));
+  return /[{,]\s*$/.test(beforeQuote) && /^\s*:/.test(afterQuote);
+}
+
+/**
+ * Redacts all known plaintext secret values of any length (including 1-3 character secrets),
+ * handling special characters, overlapping secrets, and repeated occurrences without corrupting
+ * unrelated words, URLs, identifiers, timestamps, JSON keys, or existing [REDACTED] placeholders.
+ */
+export function redactKnownSecrets(input: string, knownSecrets: Iterable<string>): string {
+  if (!input) return '';
+  let masked = redactSecrets(input);
+
+  const uniqueSecrets = Array.from(
+    new Set(
+      Array.from(knownSecrets).filter(
+        (s): s is string => typeof s === 'string' && s.length > 0 && !/^\s+$/.test(s)
+      )
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  if (uniqueSecrets.length === 0) {
+    return masked;
+  }
+
+  const protectedSpans: Array<{ start: number; end: number }> = [];
+  EXISTING_REDACTED_SPAN_RE.lastIndex = 0;
+  let redMatch: RegExpExecArray | null;
+  while ((redMatch = EXISTING_REDACTED_SPAN_RE.exec(masked)) !== null) {
+    protectedSpans.push({ start: redMatch.index, end: redMatch.index + redMatch[0].length });
+  }
+
+  const intervals: Array<{ start: number; end: number }> = [];
+
+  for (const secret of uniqueSecrets) {
+    const isShort = secret.length < 4;
+    const acceptedEndsForSecret = new Set<number>();
+    let searchPos = 0;
+
+    while (searchPos <= masked.length - secret.length) {
+      const idx = masked.indexOf(secret, searchPos);
+      if (idx === -1) break;
+      searchPos = idx + 1;
+
+      const start = idx;
+      const end = idx + secret.length;
+
+      if (protectedSpans.some((span) => start < span.end && end > span.start)) {
+        continue;
+      }
+
+      if (isShort) {
+        if (isJsonPropertyKeyAt(masked, start, end)) {
+          continue;
+        }
+        if (
+          !hasSafeShortSecretLeftBoundary(masked, start, secret, acceptedEndsForSecret) ||
+          !hasSafeShortSecretRightBoundary(masked, end, secret)
+        ) {
+          continue;
+        }
+      }
+
+      acceptedEndsForSecret.add(end);
+      intervals.push({ start, end });
+    }
+  }
+
+  if (intervals.length === 0) {
+    return masked;
+  }
+
+  intervals.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const interval of intervals) {
+    const prev = merged[merged.length - 1];
+    if (!prev || interval.start > prev.end) {
+      merged.push({ ...interval });
+    } else if (interval.end > prev.end) {
+      prev.end = interval.end;
+    }
+  }
+
+  let cursor = 0;
+  let out = '';
+  for (const span of merged) {
+    out += masked.slice(cursor, span.start) + '[REDACTED]';
+    cursor = span.end;
+  }
+  out += masked.slice(cursor);
+
+  masked = redactSecrets(out);
+  return masked;
+}
+
+export function redactKnownSecretsInValue(value: unknown, knownSecrets: Iterable<string>, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactKnownSecrets(value, knownSecrets);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => redactKnownSecretsInValue(item, knownSecrets, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      clean[k] = redactKnownSecretsInValue(v, knownSecrets, depth + 1);
+    }
+    return clean;
+  }
+  return redactKnownSecrets(String(value), knownSecrets);
+}
+
 export function redactAiPayload(input: string): string {
   return redactSecrets(input)
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')

@@ -1,7 +1,7 @@
 import { validateUpstreamUrl } from '../../proxy-worker/proxy-config';
 import { safeOutboundFetch } from '../../proxy-worker/upstream-fetch';
 import { CloudflareApiClient, CloudflareApiException, type WorkerMetadataPayload } from '../cloudflare-api';
-import { generateUuid, redactSecrets, sha256Hex } from '../crypto';
+import { generateUuid, redactKnownSecrets, redactSecrets, sha256Hex } from '../crypto';
 import { decryptSecretWithEnv, getEncryptionKey, inferModuleContentType, isProductionRuntime } from '../security';
 import type { BatchStatus, D1PreparedStatementLike, DeployQueueMessage, DeploymentStatus, WorkerEnv } from '../types';
 import { dispatchAlertEvent } from './alerts';
@@ -927,6 +927,9 @@ export async function processDeploymentJob(
     .bind(attemptId, job.organization_id, job.id, attemptNumber, claimNowIso)
     .run();
 
+  const knownSecretPlaintexts: string[] = [];
+  const decryptedSecrets: Array<{ name: string; plaintext: string }> = [];
+
   try {
     const account = await env.DB.prepare(
       `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
@@ -1102,6 +1105,16 @@ export async function processDeploymentJob(
       }
     }
 
+    for (const sec of secretBindings) {
+      try {
+        const plaintext = await decryptSecretWithEnv(sec.encryptedValue, sec.valueIv, env);
+        knownSecretPlaintexts.push(plaintext);
+        decryptedSecrets.push({ name: sec.name, plaintext });
+      } catch (decErr) {
+        throw decErr;
+      }
+    }
+
     let resolvedMigrations: Record<string, unknown> | undefined;
     if (envConfig?.do_migrations_json) {
       try {
@@ -1169,9 +1182,23 @@ export async function processDeploymentJob(
     );
 
     // Push encrypted secrets separately after script exists
-    for (const sec of secretBindings) {
-      const plaintext = await decryptSecretWithEnv(sec.encryptedValue, sec.valueIv, env);
-      await cf.putWorkerSecret(token, account.cf_account_id, job.target_script_name, sec.name, plaintext);
+    for (const sec of decryptedSecrets) {
+      try {
+        await cf.putWorkerSecret(token, account.cf_account_id, job.target_script_name, sec.name, sec.plaintext);
+      } catch (secErr) {
+        const rawMsg = secErr instanceof Error ? secErr.message : String(secErr);
+        throw new CloudflareApiException(
+          redactKnownSecrets(rawMsg, knownSecretPlaintexts),
+          secErr instanceof CloudflareApiException ? secErr.status : 500,
+          secErr instanceof CloudflareApiException
+            ? {
+                cfCode: secErr.cfCode,
+                rayId: secErr.rayId,
+                retryAfterSeconds: secErr.retryAfterSeconds,
+              }
+            : undefined
+        );
+      }
       logsJson = appendLog(logsJson, 'info', `Applied encrypted secret binding "${sec.name}".`);
     }
 
@@ -1451,7 +1478,49 @@ export async function processDeploymentJob(
   } catch (err) {
     const durationMs = Date.now() - startMs;
     const completedAt = new Date().toISOString();
-    const errorMsg = redactSecrets(err instanceof Error ? err.message : 'Deployment failed');
+    try {
+      const extraSecretRows = await env.DB.prepare(
+        `SELECT encrypted_value, value_iv FROM worker_bindings
+         WHERE organization_id = ? AND project_id = ? AND binding_type = 'secret_text'
+           AND encrypted_value IS NOT NULL AND value_iv IS NOT NULL`
+      )
+        .bind(job.organization_id, job.project_id)
+        .all<{ encrypted_value: string; value_iv: string }>();
+      for (const row of extraSecretRows.results || []) {
+        try {
+          const plaintext = await decryptSecretWithEnv(row.encrypted_value, row.value_iv, env);
+          if (plaintext && !knownSecretPlaintexts.includes(plaintext)) {
+            knownSecretPlaintexts.push(plaintext);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const stagedRows = await env.DB.prepare(
+        `SELECT s.encrypted_value, s.value_iv
+         FROM application_installation_secrets s
+         JOIN application_installations i ON i.id = s.installation_id AND i.organization_id = s.organization_id
+         WHERE i.organization_id = ? AND (i.deployment_id = ? OR i.project_id = ?)`
+      )
+        .bind(job.organization_id, job.id, job.project_id)
+        .all<{ encrypted_value: string; value_iv: string }>();
+      for (const row of stagedRows.results || []) {
+        try {
+          const plaintext = await decryptSecretWithEnv(row.encrypted_value, row.value_iv, env);
+          if (plaintext && !knownSecretPlaintexts.includes(plaintext)) {
+            knownSecretPlaintexts.push(plaintext);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // Best-effort additional secret loading for scrubbing
+    }
+    const errorMsg = redactKnownSecrets(
+      err instanceof Error ? err.message : 'Deployment failed',
+      knownSecretPlaintexts
+    );
     const httpStatus = err instanceof CloudflareApiException ? err.status : 500;
     const cfCode = err instanceof CloudflareApiException && err.cfCode ? String(err.cfCode) : String(httpStatus);
     const cfRayId = err instanceof CloudflareApiException ? err.rayId ?? null : null;
@@ -1617,6 +1686,12 @@ export async function processDeploymentJob(
       },
     });
     return { finalStatus: 'Failed' };
+  } finally {
+    for (const sec of decryptedSecrets) {
+      sec.plaintext = '';
+    }
+    decryptedSecrets.length = 0;
+    knownSecretPlaintexts.length = 0;
   }
 }
 

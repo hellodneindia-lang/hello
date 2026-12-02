@@ -1552,6 +1552,11 @@ export async function provisionMissingResources(
   verifications: ProvisioningVerificationEntry[];
   plan: AccountProvisioningPlan;
 }> {
+  const PROVISIONING_LEASE_TTL_MS = 120_000;
+  const PROVISIONING_HEARTBEAT_MS = 20_000;
+  const leaseOwner = generateUuid();
+  const leaseOwnerPattern = `%"leaseOwner":"${leaseOwner}"%`;
+
   let resumedRunId: string | null = null;
   let priorCreated: Array<{ bindingName: string; bindingType: string; resourceId: string; resourceName: string }> = [];
   let priorExistingLinked: Array<{ bindingName: string; bindingType: string; resourceId: string }> = [];
@@ -1588,51 +1593,32 @@ export async function provisionMissingResources(
       };
     }
     if (prior) {
+      const existingResults = parseJsonObject(prior.results_json);
+      const leaseExpiresMs =
+        typeof existingResults.leaseExpiresAt === 'string' ? Date.parse(existingResults.leaseExpiresAt) : NaN;
       const createdMs = Date.parse(prior.created_at || '');
       const isFreshRunning =
         prior.status === 'running' &&
         !prior.completed_at &&
-        Number.isFinite(createdMs) &&
-        Date.now() - createdMs < 120_000;
+        (Number.isFinite(leaseExpiresMs)
+          ? leaseExpiresMs > Date.now()
+          : Number.isFinite(createdMs) && Date.now() - createdMs < PROVISIONING_LEASE_TTL_MS);
       if (isFreshRunning) {
         throw new Error('Resource provisioning is already in progress for this idempotency key.');
       }
 
-      const nowIso = new Date().toISOString();
-      const claimRes = await env.DB.prepare(
-        `UPDATE deployment_provisioning_runs
-         SET status = 'running', cloudflare_account_id = ?, environment_name = ?,
-             selection_overrides_json = ?, created_at = ?, completed_at = NULL
-         WHERE id = ? AND organization_id = ? AND status = ?`
-      )
-        .bind(
-          params.cloudflareAccountId,
-          params.environmentName,
-          JSON.stringify(params.selectionOverrides || {}),
-          nowIso,
-          prior.id,
-          params.organizationId,
-          prior.status
-        )
-        .run();
-      if (Number(claimRes.meta?.changes ?? 0) !== 1) {
-        throw new Error('Resource provisioning run is currently locked by a concurrent request.');
-      }
-
-      resumedRunId = prior.id;
-      const results = parseJsonObject(prior.results_json);
+      priorCreated = Array.isArray(existingResults.created)
+        ? (existingResults.created as Array<{ bindingName: string; bindingType: string; resourceId: string; resourceName: string }>)
+        : [];
+      priorExistingLinked = Array.isArray(existingResults.existingLinked)
+        ? (existingResults.existingLinked as Array<{ bindingName: string; bindingType: string; resourceId: string }>)
+        : [];
       const verificationsObj = parseJsonObject(prior.verification_json);
-      priorCreated = Array.isArray(results.created)
-        ? (results.created as Array<{ bindingName: string; bindingType: string; resourceId: string; resourceName: string }>)
-        : [];
-      priorExistingLinked = Array.isArray(results.existingLinked)
-        ? (results.existingLinked as Array<{ bindingName: string; bindingType: string; resourceId: string }>)
-        : [];
       priorVerifications = Array.isArray(verificationsObj.entries)
         ? (verificationsObj.entries as ProvisioningVerificationEntry[])
         : [];
-      if (results.pendingResource && typeof results.pendingResource === 'object') {
-        const pr = results.pendingResource as Record<string, unknown>;
+      if (existingResults.pendingResource && typeof existingResults.pendingResource === 'object') {
+        const pr = existingResults.pendingResource as Record<string, unknown>;
         if (
           typeof pr.bindingName === 'string' &&
           typeof pr.bindingType === 'string' &&
@@ -1645,6 +1631,45 @@ export async function provisionMissingResources(
           };
         }
       }
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const nextLeaseExpiresIso = new Date(now.getTime() + PROVISIONING_LEASE_TTL_MS).toISOString();
+      const claimedResultsJson = JSON.stringify({
+        leaseOwner,
+        leaseExpiresAt: nextLeaseExpiresIso,
+        created: priorCreated,
+        existingLinked: priorExistingLinked,
+        ...(priorPendingResource
+          ? { pendingResource: { ...priorPendingResource, startedAt: nowIso } }
+          : {}),
+      });
+
+      const claimRes = await env.DB.prepare(
+        `UPDATE deployment_provisioning_runs
+         SET status = 'running', cloudflare_account_id = ?, environment_name = ?,
+             selection_overrides_json = ?, results_json = ?, created_at = ?, completed_at = NULL
+         WHERE id = ? AND organization_id = ? AND status = ?
+           AND COALESCE(created_at, '') = ? AND COALESCE(results_json, '') = ?`
+      )
+        .bind(
+          params.cloudflareAccountId,
+          params.environmentName,
+          JSON.stringify(params.selectionOverrides || {}),
+          claimedResultsJson,
+          nowIso,
+          prior.id,
+          params.organizationId,
+          prior.status,
+          prior.created_at || '',
+          prior.results_json || ''
+        )
+        .run();
+      if (Number(claimRes.meta?.changes ?? 0) !== 1) {
+        throw new Error('Resource provisioning run is currently locked by a concurrent request.');
+      }
+
+      resumedRunId = prior.id;
     }
   }
 
@@ -1652,394 +1677,494 @@ export async function provisionMissingResources(
   const created: Array<{ bindingName: string; bindingType: string; resourceId: string; resourceName: string }> = [...priorCreated];
   const existingLinked: Array<{ bindingName: string; bindingType: string; resourceId: string }> = [...priorExistingLinked];
   const verifications: ProvisioningVerificationEntry[] = [...priorVerifications];
-
-  let plan: AccountProvisioningPlan;
-  try {
-    const planned = await buildProvisioningPlan(env, {
-      organizationId: params.organizationId,
-      cloudflareAccountId: params.cloudflareAccountId,
-      projectId: params.projectId,
-      environmentName: params.environmentName,
-      targetScriptName: params.targetScriptName,
-      userId: params.userId,
-      recordRun: !resumedRunId,
-      selectionOverrides: params.selectionOverrides,
-      failOnDiscoveryError: true,
-      priorCreatedResources: priorCreated,
-      priorPendingResource,
-    });
-    plan = planned.plan;
-    if (!effectiveRunId) {
-      effectiveRunId = planned.runId || generateUuid();
-      if (params.idempotencyKey) {
-        try {
-          await env.DB.prepare(
-            `UPDATE deployment_provisioning_runs SET idempotency_key = ? WHERE id = ? AND organization_id = ?`
-          )
-            .bind(params.idempotencyKey, effectiveRunId, params.organizationId)
-            .run();
-        } catch (err) {
-          // Concurrent insert raced on the same (organization_id, idempotency_key)
-          await env.DB.prepare(`DELETE FROM deployment_provisioning_runs WHERE id = ? AND organization_id = ?`)
-            .bind(effectiveRunId, params.organizationId)
-            .run()
-            .catch(() => undefined);
-          throw new Error(
-            err instanceof Error && /UNIQUE/i.test(err.message)
-              ? 'Resource provisioning is already in progress for this idempotency key.'
-              : err instanceof Error
-                ? err.message
-                : 'Failed to lock provisioning idempotency key.'
-          );
-        }
-      }
-    } else {
-      await env.DB.prepare(
-        `UPDATE deployment_provisioning_runs SET plan_json = ? WHERE id = ? AND organization_id = ?`
-      )
-        .bind(JSON.stringify(plan), effectiveRunId, params.organizationId)
-        .run();
-    }
-  } catch (err) {
-    if (effectiveRunId) {
-      const safeMsg = redactSecrets(err instanceof Error ? err.message : 'Provisioning failed');
-      await env.DB.prepare(
-        `UPDATE deployment_provisioning_runs
-         SET status = 'failed', results_json = ?, verification_json = ?, completed_at = ?
-         WHERE id = ? AND organization_id = ?`
-      )
-        .bind(
-          JSON.stringify({ error: safeMsg, created, existingLinked }),
-          JSON.stringify({ entries: verifications }),
-          new Date().toISOString(),
-          effectiveRunId,
-          params.organizationId
-        )
-        .run()
-        .catch(() => undefined);
-    }
-    throw err;
-  }
-
-  const account = await env.DB.prepare(
-    `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
-  )
-    .bind(params.cloudflareAccountId, params.organizationId)
-    .first<CloudflareAccountRow>();
-
-  if (!account) {
-    throw new Error('Cloudflare account not found');
-  }
-
-  const token = await resolveAccountToken(env, account);
-
-  await env.DB.prepare(
-    `UPDATE deployment_provisioning_runs SET status = 'running' WHERE id = ? AND organization_id = ?`
-  )
-    .bind(effectiveRunId, params.organizationId)
-    .run();
-
   let currentPendingResource: { bindingName: string; bindingType: string; desiredName: string } | null = priorPendingResource;
+  let leaseActive = Boolean(resumedRunId);
+  let stateWriteChain: Promise<void> = Promise.resolve();
 
-  const persistProgress = async (pendingResource?: {
+  const buildResultsJson = (extra?: { includeLease?: boolean; errorMessage?: string }) => {
+    const includeLease = extra?.includeLease !== false;
+    const nowMs = Date.now();
+    return JSON.stringify({
+      ...(includeLease
+        ? {
+            leaseOwner,
+            leaseExpiresAt: new Date(nowMs + PROVISIONING_LEASE_TTL_MS).toISOString(),
+          }
+        : {}),
+      ...(extra?.errorMessage ? { error: extra.errorMessage } : {}),
+      created,
+      existingLinked,
+      ...(currentPendingResource
+        ? { pendingResource: { ...currentPendingResource, startedAt: new Date(nowMs).toISOString() } }
+        : {}),
+    });
+  };
+
+  const runLeaseFencedWrite = async (fn: () => Promise<void>): Promise<void> => {
+    const next = stateWriteChain.then(fn);
+    stateWriteChain = next.catch(() => undefined);
+    return next;
+  };
+
+  const assertLeaseAndRenew = async (pendingResource?: {
     bindingName: string;
     bindingType: string;
     desiredName: string;
   } | null) => {
-    currentPendingResource = pendingResource ?? null;
-    await env.DB.prepare(
-      `UPDATE deployment_provisioning_runs
-       SET results_json = ?, verification_json = ?
-       WHERE id = ? AND organization_id = ?`
-    )
-      .bind(
-        JSON.stringify({
-          created,
-          existingLinked,
-          ...(pendingResource ? { pendingResource: { ...pendingResource, startedAt: new Date().toISOString() } } : {}),
-        }),
-        JSON.stringify({ entries: verifications }),
-        effectiveRunId,
-        params.organizationId
+    if (!effectiveRunId || !leaseActive) return;
+    await runLeaseFencedWrite(async () => {
+      if (pendingResource !== undefined) {
+        currentPendingResource = pendingResource ?? null;
+      }
+      const nowIso = new Date().toISOString();
+      const res = await env.DB.prepare(
+        `UPDATE deployment_provisioning_runs
+         SET results_json = ?, verification_json = ?, created_at = ?
+         WHERE id = ? AND organization_id = ? AND status = 'running' AND results_json LIKE ?`
       )
-      .run();
+        .bind(
+          buildResultsJson({ includeLease: true }),
+          JSON.stringify({ entries: verifications }),
+          nowIso,
+          effectiveRunId,
+          params.organizationId,
+          leaseOwnerPattern
+        )
+        .run();
+      if (Number(res.meta?.changes ?? 0) !== 1) {
+        leaseActive = false;
+        throw new Error('Resource provisioning lease was lost to a concurrent request.');
+      }
+    });
   };
 
+  let heartbeatStopped = false;
+  let heartbeatRunning = false;
+  const heartbeatTimer = setInterval(() => {
+    if (heartbeatStopped || heartbeatRunning || !leaseActive || !effectiveRunId) return;
+    heartbeatRunning = true;
+    void assertLeaseAndRenew()
+      .catch(() => undefined)
+      .finally(() => {
+        heartbeatRunning = false;
+      });
+  }, PROVISIONING_HEARTBEAT_MS);
+  if (typeof (heartbeatTimer as { unref?: () => void }).unref === 'function') {
+    (heartbeatTimer as { unref: () => void }).unref();
+  }
+
+  let plan: AccountProvisioningPlan;
   try {
-    // Reject explicit create_new collisions before performing any partial resource creation
-    for (const item of plan.items) {
-      if (
-        item.status === 'manual_action_required' &&
-        params.selectionOverrides?.[item.bindingName]?.action === 'create_new'
-      ) {
-        throw new Error(item.reason);
+    try {
+      const planned = await buildProvisioningPlan(env, {
+        organizationId: params.organizationId,
+        cloudflareAccountId: params.cloudflareAccountId,
+        projectId: params.projectId,
+        environmentName: params.environmentName,
+        targetScriptName: params.targetScriptName,
+        userId: params.userId,
+        recordRun: !resumedRunId,
+        selectionOverrides: params.selectionOverrides,
+        failOnDiscoveryError: true,
+        priorCreatedResources: priorCreated,
+        priorPendingResource,
+      });
+      plan = planned.plan;
+      if (!effectiveRunId) {
+        effectiveRunId = planned.runId || generateUuid();
+        if (params.idempotencyKey) {
+          try {
+            await env.DB.prepare(
+              `UPDATE deployment_provisioning_runs SET idempotency_key = ? WHERE id = ? AND organization_id = ?`
+            )
+              .bind(params.idempotencyKey, effectiveRunId, params.organizationId)
+              .run();
+          } catch (err) {
+            // Concurrent insert raced on the same (organization_id, idempotency_key)
+            await env.DB.prepare(`DELETE FROM deployment_provisioning_runs WHERE id = ? AND organization_id = ?`)
+              .bind(effectiveRunId, params.organizationId)
+              .run()
+              .catch(() => undefined);
+            throw new Error(
+              err instanceof Error && /UNIQUE/i.test(err.message)
+                ? 'Resource provisioning is already in progress for this idempotency key.'
+                : err instanceof Error
+                  ? err.message
+                  : 'Failed to lock provisioning idempotency key.'
+            );
+          }
+        }
+        const startIso = new Date().toISOString();
+        const startClaim = await env.DB.prepare(
+          `UPDATE deployment_provisioning_runs
+           SET status = 'running', results_json = ?, created_at = ?
+           WHERE id = ? AND organization_id = ? AND status = 'planned'`
+        )
+          .bind(buildResultsJson({ includeLease: true }), startIso, effectiveRunId, params.organizationId)
+          .run();
+        if (Number(startClaim.meta?.changes ?? 0) !== 1) {
+          throw new Error('Resource provisioning run is currently locked by a concurrent request.');
+        }
+        leaseActive = true;
+      } else {
+        await runLeaseFencedWrite(async () => {
+          const planUpd = await env.DB.prepare(
+            `UPDATE deployment_provisioning_runs SET plan_json = ?
+             WHERE id = ? AND organization_id = ? AND status = 'running' AND results_json LIKE ?`
+          )
+            .bind(JSON.stringify(plan), effectiveRunId, params.organizationId, leaseOwnerPattern)
+            .run();
+          if (Number(planUpd.meta?.changes ?? 0) !== 1) {
+            leaseActive = false;
+            throw new Error('Resource provisioning lease was lost to a concurrent request.');
+          }
+        });
       }
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : 'Provisioning failed');
+      if (effectiveRunId && leaseActive) {
+        await runLeaseFencedWrite(async () => {
+          await env.DB.prepare(
+            `UPDATE deployment_provisioning_runs
+             SET status = 'failed', results_json = ?, verification_json = ?, completed_at = ?
+             WHERE id = ? AND organization_id = ? AND status = 'running' AND results_json LIKE ?`
+          )
+            .bind(
+              buildResultsJson({ includeLease: false, errorMessage: safeMsg }),
+              JSON.stringify({ entries: verifications }),
+              new Date().toISOString(),
+              effectiveRunId,
+              params.organizationId,
+              leaseOwnerPattern
+            )
+            .run()
+            .catch(() => undefined);
+          leaseActive = false;
+        });
+      }
+      throw err;
     }
 
-    for (const item of plan.items) {
-      if (item.status === 'skipped') continue;
+    const account = await env.DB.prepare(
+      `SELECT * FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+    )
+      .bind(params.cloudflareAccountId, params.organizationId)
+      .first<CloudflareAccountRow>();
 
-      if (item.status === 'existing' && item.resolvedResourceId) {
-        if (['d1', 'kv_namespace', 'r2_bucket', 'queue', 'service'].includes(item.bindingType)) {
-          const wasRecoveredFromInterruptedPending =
-            priorPendingResource &&
-            priorPendingResource.bindingName === item.bindingName &&
-            priorPendingResource.bindingType === item.bindingType &&
-            priorPendingResource.desiredName === (item.resolvedResourceName || item.desiredName);
+    if (!account) {
+      throw new Error('Cloudflare account not found');
+    }
 
-          if (wasRecoveredFromInterruptedPending && ['d1', 'kv_namespace', 'r2_bucket', 'queue'].includes(item.bindingType)) {
-            const now = new Date().toISOString();
-            const verification = await verifyProvisionedResource(
-              env,
-              token,
-              account.cf_account_id,
-              item,
-              item.resolvedResourceId,
-              item.resolvedResourceName || item.desiredName
-            );
-            await env.DB.prepare(
-              `INSERT INTO cloudflare_resources (
-                id, organization_id, cloudflare_account_id, resource_type, resource_id, resource_name,
-                environment_name, managed_by_clareos, metadata_json, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-              ON CONFLICT(organization_id, cloudflare_account_id, resource_type, resource_id) DO UPDATE SET
-                resource_name = excluded.resource_name,
-                metadata_json = excluded.metadata_json,
-                updated_at = excluded.updated_at`
-            )
-              .bind(
-                generateUuid(),
-                params.organizationId,
-                account.id,
-                item.bindingType,
+    const token = await resolveAccountToken(env, account);
+
+    await assertLeaseAndRenew();
+
+    const persistProgress = async (pendingResource?: {
+      bindingName: string;
+      bindingType: string;
+      desiredName: string;
+    } | null) => {
+      await assertLeaseAndRenew(pendingResource ?? null);
+    };
+
+    try {
+      // Reject explicit create_new collisions before performing any partial resource creation
+      for (const item of plan.items) {
+        if (
+          item.status === 'manual_action_required' &&
+          params.selectionOverrides?.[item.bindingName]?.action === 'create_new'
+        ) {
+          throw new Error(item.reason);
+        }
+      }
+
+      for (const item of plan.items) {
+        if (item.status === 'skipped') continue;
+
+        if (item.status === 'existing' && item.resolvedResourceId) {
+          if (['d1', 'kv_namespace', 'r2_bucket', 'queue', 'service'].includes(item.bindingType)) {
+            const wasRecoveredFromInterruptedPending =
+              priorPendingResource &&
+              priorPendingResource.bindingName === item.bindingName &&
+              priorPendingResource.bindingType === item.bindingType &&
+              priorPendingResource.desiredName === (item.resolvedResourceName || item.desiredName);
+
+            if (wasRecoveredFromInterruptedPending && ['d1', 'kv_namespace', 'r2_bucket', 'queue'].includes(item.bindingType)) {
+              await assertLeaseAndRenew();
+              const now = new Date().toISOString();
+              const verification = await verifyProvisionedResource(
+                env,
+                token,
+                account.cf_account_id,
+                item,
                 item.resolvedResourceId,
-                item.resolvedResourceName || item.desiredName,
-                params.environmentName,
-                JSON.stringify({
-                  bindingName: item.bindingName,
-                  projectId: params.projectId,
-                  verified: verification.verified,
-                  verificationMethod: verification.verificationMethod,
-                }),
-                now,
-                now
+                item.resolvedResourceName || item.desiredName
+              );
+              await assertLeaseAndRenew();
+              await env.DB.prepare(
+                `INSERT INTO cloudflare_resources (
+                  id, organization_id, cloudflare_account_id, resource_type, resource_id, resource_name,
+                  environment_name, managed_by_clareos, metadata_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                ON CONFLICT(organization_id, cloudflare_account_id, resource_type, resource_id) DO UPDATE SET
+                  resource_name = excluded.resource_name,
+                  metadata_json = excluded.metadata_json,
+                  updated_at = excluded.updated_at`
               )
-              .run();
-            if (!created.some((c) => c.bindingName === item.bindingName && c.resourceId === item.resolvedResourceId)) {
-              created.push({
+                .bind(
+                  generateUuid(),
+                  params.organizationId,
+                  account.id,
+                  item.bindingType,
+                  item.resolvedResourceId,
+                  item.resolvedResourceName || item.desiredName,
+                  params.environmentName,
+                  JSON.stringify({
+                    bindingName: item.bindingName,
+                    projectId: params.projectId,
+                    verified: verification.verified,
+                    verificationMethod: verification.verificationMethod,
+                  }),
+                  now,
+                  now
+                )
+                .run();
+              if (!created.some((c) => c.bindingName === item.bindingName && c.resourceId === item.resolvedResourceId)) {
+                created.push({
+                  bindingName: item.bindingName,
+                  bindingType: item.bindingType,
+                  resourceId: item.resolvedResourceId,
+                  resourceName: item.resolvedResourceName || item.desiredName,
+                });
+              }
+              if (!verifications.some((v) => v.bindingName === item.bindingName && v.resourceId === item.resolvedResourceId)) {
+                verifications.push(verification);
+              }
+            }
+
+            await assertLeaseAndRenew();
+            await upsertAccountBindingResourceId(env, {
+              organizationId: params.organizationId,
+              projectId: params.projectId,
+              environmentName: params.environmentName,
+              cloudflareAccountId: account.id,
+              bindingType: item.bindingType,
+              bindingName: item.bindingName,
+              resourceId: item.resolvedResourceId,
+              metadata: {
+                ...(item.bindingType === 'd1' ? { database_name: item.resolvedResourceName || item.desiredName } : {}),
+                ...(item.bindingType === 'r2_bucket' ? { bucket_name: item.resolvedResourceName || item.desiredName } : {}),
+                ...(item.bindingType === 'queue' ? { queue_name: item.resolvedResourceName || item.desiredName } : {}),
+              },
+            });
+
+            const alreadyInCreated = created.some(
+              (c) => c.bindingName === item.bindingName && c.resourceId === item.resolvedResourceId
+            );
+            if (
+              !alreadyInCreated &&
+              !existingLinked.some((e) => e.bindingName === item.bindingName && e.resourceId === item.resolvedResourceId)
+            ) {
+              existingLinked.push({
+                bindingName: item.bindingName,
+                bindingType: item.bindingType,
+                resourceId: item.resolvedResourceId,
+              });
+            }
+            if (!verifications.some((v) => v.bindingName === item.bindingName && v.resourceId === item.resolvedResourceId)) {
+              verifications.push({
                 bindingName: item.bindingName,
                 bindingType: item.bindingType,
                 resourceId: item.resolvedResourceId,
                 resourceName: item.resolvedResourceName || item.desiredName,
+                verified: true,
+                verificationMethod: 'pre-existing',
+                detail: item.reason,
               });
             }
-            if (!verifications.some((v) => v.bindingName === item.bindingName && v.resourceId === item.resolvedResourceId)) {
-              verifications.push(verification);
-            }
+            await persistProgress(null);
           }
-
-          await upsertAccountBindingResourceId(env, {
-            organizationId: params.organizationId,
-            projectId: params.projectId,
-            environmentName: params.environmentName,
-            cloudflareAccountId: account.id,
-            bindingType: item.bindingType,
-            bindingName: item.bindingName,
-            resourceId: item.resolvedResourceId,
-            metadata: {
-              ...(item.bindingType === 'd1' ? { database_name: item.resolvedResourceName || item.desiredName } : {}),
-              ...(item.bindingType === 'r2_bucket' ? { bucket_name: item.resolvedResourceName || item.desiredName } : {}),
-              ...(item.bindingType === 'queue' ? { queue_name: item.resolvedResourceName || item.desiredName } : {}),
-            },
-          });
-
-          const alreadyInCreated = created.some(
-            (c) => c.bindingName === item.bindingName && c.resourceId === item.resolvedResourceId
-          );
-          if (
-            !alreadyInCreated &&
-            !existingLinked.some((e) => e.bindingName === item.bindingName && e.resourceId === item.resolvedResourceId)
-          ) {
-            existingLinked.push({
-              bindingName: item.bindingName,
-              bindingType: item.bindingType,
-              resourceId: item.resolvedResourceId,
-            });
-          }
-          if (!verifications.some((v) => v.bindingName === item.bindingName && v.resourceId === item.resolvedResourceId)) {
-            verifications.push({
-              bindingName: item.bindingName,
-              bindingType: item.bindingType,
-              resourceId: item.resolvedResourceId,
-              resourceName: item.resolvedResourceName || item.desiredName,
-              verified: true,
-              verificationMethod: 'pre-existing',
-              detail: item.reason,
-            });
-          }
-          await persistProgress(null);
+          continue;
         }
-        continue;
-      }
 
-      if (item.status !== 'missing_to_create') continue;
+        if (item.status !== 'missing_to_create') continue;
 
-      let resourceId = '';
-      const resourceName = item.desiredName;
+        let resourceId = '';
+        const resourceName = item.desiredName;
 
-      // Persist in-flight creation intent before mutating Cloudflare so lost responses reconcile cleanly on retry
-      await persistProgress({
-        bindingName: item.bindingName,
-        bindingType: item.bindingType,
-        desiredName: resourceName,
-      });
+        // Persist in-flight creation intent & assert lease before mutating Cloudflare
+        await persistProgress({
+          bindingName: item.bindingName,
+          bindingType: item.bindingType,
+          desiredName: resourceName,
+        });
 
-      if (item.bindingType === 'd1') {
-        const db = await createD1Database(env, token, account.cf_account_id, resourceName);
-        resourceId = db.uuid;
-      } else if (item.bindingType === 'kv_namespace') {
-        const ns = await createKvNamespace(env, token, account.cf_account_id, resourceName);
-        resourceId = ns.id;
-      } else if (item.bindingType === 'r2_bucket') {
-        const bucket = await createR2Bucket(env, token, account.cf_account_id, resourceName);
-        resourceId = bucket.name || resourceName;
-      } else if (item.bindingType === 'queue') {
-        const q = await createQueue(env, token, account.cf_account_id, resourceName);
-        resourceId = q.queue_name || resourceName;
-      }
+        if (item.bindingType === 'd1') {
+          const db = await createD1Database(env, token, account.cf_account_id, resourceName);
+          resourceId = db.uuid;
+        } else if (item.bindingType === 'kv_namespace') {
+          const ns = await createKvNamespace(env, token, account.cf_account_id, resourceName);
+          resourceId = ns.id;
+        } else if (item.bindingType === 'r2_bucket') {
+          const bucket = await createR2Bucket(env, token, account.cf_account_id, resourceName);
+          resourceId = bucket.name || resourceName;
+        } else if (item.bindingType === 'queue') {
+          const q = await createQueue(env, token, account.cf_account_id, resourceName);
+          resourceId = q.queue_name || resourceName;
+        }
 
-      if (!resourceId) continue;
+        if (!resourceId) continue;
 
-      const verification = await verifyProvisionedResource(
-        env,
-        token,
-        account.cf_account_id,
-        item,
-        resourceId,
-        resourceName
-      );
-      verifications.push(verification);
+        await assertLeaseAndRenew({
+          bindingName: item.bindingName,
+          bindingType: item.bindingType,
+          desiredName: resourceName,
+        });
 
-      const now = new Date().toISOString();
-      await env.DB.prepare(
-        `INSERT INTO cloudflare_resources (
-          id, organization_id, cloudflare_account_id, resource_type, resource_id, resource_name,
-          environment_name, managed_by_clareos, metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-        ON CONFLICT(organization_id, cloudflare_account_id, resource_type, resource_id) DO UPDATE SET
-          resource_name = excluded.resource_name,
-          metadata_json = excluded.metadata_json,
-          updated_at = excluded.updated_at`
-      )
-        .bind(
-          generateUuid(),
-          params.organizationId,
-          account.id,
-          item.bindingType,
+        const verification = await verifyProvisionedResource(
+          env,
+          token,
+          account.cf_account_id,
+          item,
+          resourceId,
+          resourceName
+        );
+        verifications.push(verification);
+
+        const now = new Date().toISOString();
+        await env.DB.prepare(
+          `INSERT INTO cloudflare_resources (
+            id, organization_id, cloudflare_account_id, resource_type, resource_id, resource_name,
+            environment_name, managed_by_clareos, metadata_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+          ON CONFLICT(organization_id, cloudflare_account_id, resource_type, resource_id) DO UPDATE SET
+            resource_name = excluded.resource_name,
+            metadata_json = excluded.metadata_json,
+            updated_at = excluded.updated_at`
+        )
+          .bind(
+            generateUuid(),
+            params.organizationId,
+            account.id,
+            item.bindingType,
+            resourceId,
+            resourceName,
+            params.environmentName,
+            JSON.stringify({
+              bindingName: item.bindingName,
+              projectId: params.projectId,
+              verified: verification.verified,
+              verificationMethod: verification.verificationMethod,
+            }),
+            now,
+            now
+          )
+          .run();
+
+        await upsertAccountBindingResourceId(env, {
+          organizationId: params.organizationId,
+          projectId: params.projectId,
+          environmentName: params.environmentName,
+          cloudflareAccountId: account.id,
+          bindingType: item.bindingType,
+          bindingName: item.bindingName,
+          resourceId,
+          metadata: {
+            ...(item.bindingType === 'd1' ? { database_name: resourceName } : {}),
+            ...(item.bindingType === 'r2_bucket' ? { bucket_name: resourceName } : {}),
+            ...(item.bindingType === 'queue' ? { queue_name: resourceName } : {}),
+            verified: verification.verified,
+          },
+        });
+
+        created.push({
+          bindingName: item.bindingName,
+          bindingType: item.bindingType,
           resourceId,
           resourceName,
-          params.environmentName,
-          JSON.stringify({
-            bindingName: item.bindingName,
-            projectId: params.projectId,
-            verified: verification.verified,
-            verificationMethod: verification.verificationMethod,
-          }),
-          now,
-          now
-        )
-        .run();
+        });
 
-      await upsertAccountBindingResourceId(env, {
+        // Incrementally flush created resource progress and clear pending intent
+        await persistProgress(null);
+      }
+
+      const completedAt = new Date().toISOString();
+      await runLeaseFencedWrite(async () => {
+        currentPendingResource = null;
+        const compRes = await env.DB.prepare(
+          `UPDATE deployment_provisioning_runs
+           SET status = 'completed', results_json = ?, verification_json = ?, completed_at = ?
+           WHERE id = ? AND organization_id = ? AND status = 'running' AND results_json LIKE ?`
+        )
+          .bind(
+            JSON.stringify({ created, existingLinked }),
+            JSON.stringify({ entries: verifications }),
+            completedAt,
+            effectiveRunId,
+            params.organizationId,
+            leaseOwnerPattern
+          )
+          .run();
+        if (Number(compRes.meta?.changes ?? 0) !== 1) {
+          leaseActive = false;
+          throw new Error('Resource provisioning lease was lost to a concurrent request.');
+        }
+        leaseActive = false;
+      });
+
+      await recordAuditLog(env, {
         organizationId: params.organizationId,
-        projectId: params.projectId,
-        environmentName: params.environmentName,
-        cloudflareAccountId: account.id,
-        bindingType: item.bindingType,
-        bindingName: item.bindingName,
-        resourceId,
-        metadata: {
-          ...(item.bindingType === 'd1' ? { database_name: resourceName } : {}),
-          ...(item.bindingType === 'r2_bucket' ? { bucket_name: resourceName } : {}),
-          ...(item.bindingType === 'queue' ? { queue_name: resourceName } : {}),
-          verified: verification.verified,
+        actorUserId: params.userId,
+        action: 'deployment.resources_provisioned',
+        resourceType: 'worker_project',
+        resourceId: params.projectId,
+        status: 'success',
+        ipAddress: params.ipAddress,
+        details: {
+          runId: effectiveRunId,
+          cloudflareAccountId: account.id,
+          environmentName: params.environmentName,
+          createdCount: created.length,
+          existingLinkedCount: existingLinked.length,
+          verifiedCount: verifications.filter((v) => v.verified).length,
         },
       });
 
-      created.push({
-        bindingName: item.bindingName,
-        bindingType: item.bindingType,
-        resourceId,
-        resourceName,
-      });
-
-      // Incrementally flush created resource progress and clear pending intent
-      await persistProgress(null);
-    }
-
-    const completedAt = new Date().toISOString();
-    await env.DB.prepare(
-      `UPDATE deployment_provisioning_runs
-       SET status = 'completed', results_json = ?, verification_json = ?, completed_at = ?
-       WHERE id = ? AND organization_id = ?`
-    )
-      .bind(
-        JSON.stringify({ created, existingLinked }),
-        JSON.stringify({ entries: verifications }),
-        completedAt,
-        effectiveRunId,
-        params.organizationId
-      )
-      .run();
-
-    await recordAuditLog(env, {
-      organizationId: params.organizationId,
-      actorUserId: params.userId,
-      action: 'deployment.resources_provisioned',
-      resourceType: 'worker_project',
-      resourceId: params.projectId,
-      status: 'success',
-      ipAddress: params.ipAddress,
-      details: {
+      return {
         runId: effectiveRunId,
-        cloudflareAccountId: account.id,
-        environmentName: params.environmentName,
-        createdCount: created.length,
-        existingLinkedCount: existingLinked.length,
-        verifiedCount: verifications.filter((v) => v.verified).length,
-      },
-    });
-
-    return {
-      runId: effectiveRunId,
-      status: 'completed',
-      created,
-      existingLinked,
-      verifications,
-      plan,
-    };
-  } catch (err) {
-    const safeMsg = redactSecrets(err instanceof Error ? err.message : 'Provisioning failed');
-    await env.DB.prepare(
-      `UPDATE deployment_provisioning_runs
-       SET status = 'failed', results_json = ?, verification_json = ?, completed_at = ?
-       WHERE id = ? AND organization_id = ?`
-    )
-      .bind(
-        JSON.stringify({
-          error: safeMsg,
-          created,
-          existingLinked,
-          ...(currentPendingResource ? { pendingResource: currentPendingResource } : {}),
-        }),
-        JSON.stringify({ entries: verifications }),
-        new Date().toISOString(),
-        effectiveRunId,
-        params.organizationId
-      )
-      .run()
-      .catch(() => undefined);
-    throw new Error(safeMsg);
+        status: 'completed',
+        created,
+        existingLinked,
+        verifications,
+        plan,
+      };
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : 'Provisioning failed');
+      if (leaseActive && effectiveRunId) {
+        await runLeaseFencedWrite(async () => {
+          await env.DB.prepare(
+            `UPDATE deployment_provisioning_runs
+             SET status = 'failed', results_json = ?, verification_json = ?, completed_at = ?
+             WHERE id = ? AND organization_id = ? AND status = 'running' AND results_json LIKE ?`
+          )
+            .bind(
+              buildResultsJson({ includeLease: false, errorMessage: safeMsg }),
+              JSON.stringify({ entries: verifications }),
+              new Date().toISOString(),
+              effectiveRunId,
+              params.organizationId,
+              leaseOwnerPattern
+            )
+            .run()
+            .catch(() => undefined);
+          leaseActive = false;
+        });
+      }
+      throw new Error(safeMsg);
+    }
+  } finally {
+    heartbeatStopped = true;
+    clearInterval(heartbeatTimer);
   }
 }
 

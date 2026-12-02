@@ -7,6 +7,7 @@ import {
   generateUuid,
   normalizeKeyVersion,
   parseCiphertextEnvelope,
+  redactKnownSecrets,
   redactSecrets,
   sha256Hex,
   validateEncryptionKeyMaterial,
@@ -1396,13 +1397,19 @@ const SENSITIVE_AUDIT_KEY_RE =
   /password|passwd|passphrase|passcode|(?:^|[_-])pass(?:$|[_-])|secret|token|apikey|api_key|jwt|authorization|cookie|credential|private_?key/i;
 const SENSITIVE_AUDIT_CAMEL_PASS_RE = /(?:^|[^a-z])Pass(?:$|[A-Z0-9_-])/;
 
-export function sanitizeAuditDetails(value: unknown, depth = 0): unknown {
+export function sanitizeAuditDetails(
+  value: unknown,
+  depth = 0,
+  knownSecrets?: Iterable<string>
+): unknown {
   if (depth > 6) return '[TRUNCATED]';
   if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactSecrets(value);
+  if (typeof value === 'string') {
+    return knownSecrets ? redactKnownSecrets(value, knownSecrets) : redactSecrets(value);
+  }
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (Array.isArray(value)) {
-    return value.slice(0, 50).map((item) => sanitizeAuditDetails(item, depth + 1));
+    return value.slice(0, 50).map((item) => sanitizeAuditDetails(item, depth + 1, knownSecrets));
   }
   if (typeof value === 'object') {
     const clean: Record<string, unknown> = {};
@@ -1410,12 +1417,13 @@ export function sanitizeAuditDetails(value: unknown, depth = 0): unknown {
       if (SENSITIVE_AUDIT_KEY_RE.test(k) || SENSITIVE_AUDIT_CAMEL_PASS_RE.test(k)) {
         clean[k] = v ? '[REDACTED]' : null;
       } else {
-        clean[k] = sanitizeAuditDetails(v, depth + 1);
+        clean[k] = sanitizeAuditDetails(v, depth + 1, knownSecrets);
       }
     }
     return clean;
   }
-  return String(value);
+  const strVal = String(value);
+  return knownSecrets ? redactKnownSecrets(strVal, knownSecrets) : redactSecrets(strVal);
 }
 
 export async function recordAuditLog(
@@ -1429,13 +1437,16 @@ export async function recordAuditLog(
     status: 'success' | 'failure' | 'denied';
     ipAddress?: string;
     details?: Record<string, unknown>;
+    knownSecrets?: Iterable<string>;
   }
 ): Promise<void> {
   if (!entry.organizationId || entry.organizationId === 'unknown') return;
   try {
     const id = generateUuid();
     const now = new Date().toISOString();
-    const sanitizedDetails = entry.details ? (sanitizeAuditDetails(entry.details) as Record<string, unknown>) : {};
+    const sanitizedDetails = entry.details
+      ? (sanitizeAuditDetails(entry.details, 0, entry.knownSecrets) as Record<string, unknown>)
+      : {};
     await env.DB.prepare(
       `INSERT INTO audit_logs (id, organization_id, actor_user_id, action, resource_type, resource_id, status, ip_address, details_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`

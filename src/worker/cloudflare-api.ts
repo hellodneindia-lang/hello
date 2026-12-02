@@ -1,5 +1,5 @@
 import { validateKvExpirationTtl } from '../proxy-worker/kv-ttl';
-import { redactSecrets } from './crypto';
+import { redactKnownSecrets, redactSecrets } from './crypto';
 
 export const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4';
 export const CLOUDFLARE_OAUTH_AUTH_URL = 'https://dash.cloudflare.com/oauth2/auth';
@@ -383,18 +383,31 @@ export class CloudflareApiClient {
     secretName: string,
     secretValue: string
   ): Promise<void> {
-    await this.request(
-      `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/secrets`,
-      token,
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          name: secretName,
-          text: secretValue,
-          type: 'secret_text',
-        }),
+    try {
+      await this.request(
+        `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/secrets`,
+        token,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            name: secretName,
+            text: secretValue,
+            type: 'secret_text',
+          }),
+        }
+      );
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Cloudflare API secret update failed';
+      const safeMsg = redactKnownSecrets(rawMsg, [secretValue]);
+      if (err instanceof CloudflareApiException) {
+        throw new CloudflareApiException(safeMsg, err.status, {
+          cfCode: err.cfCode,
+          rayId: err.rayId,
+          retryAfterSeconds: err.retryAfterSeconds,
+        });
       }
-    );
+      throw new CloudflareApiException(safeMsg, 502);
+    }
   }
 
   async createWorkerDeployment(

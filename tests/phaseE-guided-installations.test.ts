@@ -6,7 +6,8 @@ import {
 import { upsertDiscoveredCatalogEntry } from '../src/worker/services/catalog-discovery-service';
 import { evaluateCatalogRepository } from '../src/worker/services/catalog-evaluation-service';
 import { processDeploymentJob } from '../src/worker/services/deployment-engine';
-import { hashPasswordArgon2id } from '../src/worker/crypto';
+import { provisionMissingResources } from '../src/worker/services/wrangler-config';
+import { hashPasswordArgon2id, redactKnownSecrets, redactKnownSecretsInValue } from '../src/worker/crypto';
 import type { Role } from '../src/worker/types';
 import type {
   CatalogChecklistItemSubmission,
@@ -2610,4 +2611,881 @@ describe('Phase E — Guided Application Installation & Deployment Experience', 
     );
     expect(delegatedDeniedStart.status).toBe(403);
   });
+
+  it('prevents stale-lock split-brain in execution and provisioning, blocks retry state mutations on revoked templates, and scrubs custom secrets from errors', async () => {
+    const nowIso = new Date().toISOString();
+
+    // 1. Mid-flight installation lock loss (stale/evicted lock) + concurrent config/cancel/retry/verify lock checks
+    let d1PauseResolve: (() => void) | null = null;
+    let pausedOnce = false;
+    let d1CreateCalls = 0;
+
+    const lockState: {
+      cfAccountId: string;
+      workersDevSubdomain: string;
+      failSecretErrorWithCustomValue?: string;
+    } = {
+      cfAccountId: 'ff'.repeat(16),
+      workersDevSubdomain: 'lock-audit',
+    };
+
+    const lockFetch: typeof fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(urlStr);
+      const method = (init?.method || 'GET').toUpperCase();
+      const cfJson = (result: unknown, status = 200) =>
+        new Response(JSON.stringify({ success: true, errors: [], messages: [], result }), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      if (url.hostname === 'api.cloudflare.com') {
+        const p = url.pathname.replace(/^\/client\/v4/, '');
+        if (p === '/user/tokens/verify') return cfJson({ id: 'tok-lock', status: 'active' });
+        if (p === `/accounts/${lockState.cfAccountId}` && method === 'GET') {
+          return cfJson({ id: lockState.cfAccountId, name: 'Lock Account', settings: {} });
+        }
+        if (p === `/accounts/${lockState.cfAccountId}/workers/subdomain`) {
+          return cfJson({ subdomain: lockState.workersDevSubdomain });
+        }
+        if (p === `/accounts/${lockState.cfAccountId}/workers/scripts` && method === 'GET') {
+          return cfJson([]);
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+$/.test(p)) {
+          if (method === 'GET') {
+            return new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: 'Not found' }] }), { status: 404 });
+          }
+          return cfJson({ id: 'worker-app', etag: 'etag-1' });
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+\/secrets$/.test(p) && method === 'PUT') {
+          if (lockState.failSecretErrorWithCustomValue) {
+            return new Response(
+              JSON.stringify({
+                success: false,
+                errors: [{ code: 10011, message: `Secret value ${lockState.failSecretErrorWithCustomValue} is invalid` }],
+                result: null,
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return cfJson({ name: 'API_KEY', type: 'secret_text' });
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+\/versions$/.test(p)) {
+          return cfJson({ items: [{ id: 'ver-lock-1' }] });
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+\/deployments$/.test(p)) {
+          return cfJson({ deployments: [] });
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+\/subdomain$/.test(p)) {
+          return cfJson({ enabled: true });
+        }
+        if (p === `/accounts/${lockState.cfAccountId}/d1/database`) {
+          if (method === 'GET') return cfJson([]);
+          if (method === 'POST') {
+            d1CreateCalls++;
+            if (!pausedOnce) {
+              pausedOnce = true;
+              await new Promise<void>((resolve) => {
+                d1PauseResolve = resolve;
+              });
+            }
+            const body = JSON.parse(String(init?.body || '{}')) as { name: string };
+            return cfJson({ uuid: `dddddddd-1111-2222-3333-${String(d1CreateCalls).padStart(12, '0')}`, name: body.name, version: 'production' });
+          }
+        }
+        if (/^\/accounts\/[^/]+\/d1\/database\/[^/]+$/.test(p) && method === 'GET') {
+          return cfJson({ uuid: p.split('/').pop(), name: 'lock-db', version: 'production' });
+        }
+        if (p === `/accounts/${lockState.cfAccountId}/storage/kv/namespaces`) {
+          if (method === 'GET') return cfJson([]);
+          if (method === 'POST') {
+            const body = JSON.parse(String(init?.body || '{}')) as { title: string };
+            return cfJson({ id: `kv-${Date.now()}`, title: body.title });
+          }
+        }
+        if (p === `/accounts/${lockState.cfAccountId}/r2/buckets` && method === 'GET') {
+          return cfJson({ buckets: [] });
+        }
+        if (p === `/accounts/${lockState.cfAccountId}/queues` && method === 'GET') {
+          return cfJson([]);
+        }
+      }
+      if (url.hostname.endsWith('.workers.dev')) {
+        return new Response('ok', { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const lockCtx = createTestEnv(lockFetch);
+    cleanups.push(lockCtx.cleanup);
+
+    const owner = await registerTestUser(lockCtx.app, lockCtx.env, {
+      email: 'lock-owner@example.com',
+      fullName: 'Lock Owner',
+    });
+    const accountId = await verifyEmailAndConnectAccount(lockCtx, owner, lockState.cfAccountId);
+
+    // Seed a published D1+KV template that provisions a D1 resource
+    const tplId = crypto.randomUUID();
+    const verId = crypto.randomUUID();
+    const bp = {
+      category: 'api',
+      applicationType: 'worker-api',
+      compatibility: { runtime: 'cloudflare-workers', framework: 'Hono', minCompatibilityDate: '2025-01-01', previewCompatible: true },
+      runtime: { mainModule: 'src/index.ts', compatibilityDate: '2026-01-01', compatibilityFlags: [], observabilityEnabled: true },
+      wrangler: { format: 'toml', preservedUnknown: {} },
+      resources: [{ bindingName: 'DB', bindingType: 'd1', logicalName: 'app-db', required: true, provisionable: true }],
+      envVars: [],
+      secretDeclarations: [],
+      routing: { mode: 'workers_dev', supportsWorkersDev: true },
+      deploymentSettings: { defaultEnvironment: 'production', deployMode: 'create-new', autoCreateInitialRevision: true },
+      gitReference: null,
+      parameters: [],
+      starterFiles: [{ filePath: 'src/index.ts', contentText: 'export default { fetch() { return new Response("ok"); } };' }],
+      setupInstructions: '',
+    };
+    const chk = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(bp)))))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    await lockCtx.env.DB.prepare(
+      `INSERT INTO application_templates (id, organization_id, source_type, slug, name, description, category, application_type, status, latest_version_number, latest_version_id, preview_compatible, created_by, created_at, updated_at)
+       VALUES (?, ?, 'organization', 'lock-d1-tpl', 'Lock D1 Template', 'D1 template', 'api', 'worker-api', 'published', 1, ?, 1, ?, ?, ?)`
+    )
+      .bind(tplId, owner.user.organizationId, verId, owner.user.id, nowIso, nowIso)
+      .run();
+    await lockCtx.env.DB.prepare(
+      `INSERT INTO application_template_versions (id, template_id, organization_id, version_number, changelog, compatibility_requirements_json, blueprint_json, validation_json, checksum_sha256, is_published, published_by, published_at, created_at)
+       VALUES (?, ?, ?, 1, 'v1', ?, ?, ?, ?, 1, ?, ?, ?)`
+    )
+      .bind(verId, tplId, owner.user.organizationId, JSON.stringify(bp.compatibility), JSON.stringify(bp), JSON.stringify({ valid: true, errors: [], warnings: [], preservedUnknownKeys: [], checkedAt: nowIso }), chk, owner.user.id, nowIso, nowIso)
+      .run();
+
+    const startRes = await lockCtx.app.fetch(
+      new Request('https://test.worker-manager.local/api/installations', {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({ templateId: tplId, cloudflareAccountId: accountId, appName: 'Lock Fenced App' }),
+      }),
+      lockCtx.env
+    );
+    expect(startRes.status).toBe(201);
+    const instId = ((await startRes.json()) as InstallationDetailResponse).installation.id;
+
+    const revRes = await lockCtx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${instId}/review`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({}),
+      }),
+      lockCtx.env
+    );
+    const digest = ((await revRes.json()) as InstallationDetailResponse).installation.reviewSummary!.confirmationDigest;
+
+    // Start executeInstallation -> pauses inside Cloudflare D1 create
+    const execPromise = lockCtx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${instId}/execute`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({ confirm: true, confirmationDigest: digest, idempotencyKey: 'exec-lock-fence-1' }),
+      }),
+      lockCtx.env
+    );
+
+    // Wait briefly until Worker 1 pauses inside POST /d1/database
+    for (let i = 0; i < 40 && !d1PauseResolve; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(d1PauseResolve).not.toBeNull();
+
+    // While Worker 1 holds the operation lock, concurrent /config, /cancel, /retry MUST return 409
+    const [concCfg, concCancel, concRetry] = await Promise.all([
+      lockCtx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/installations/${instId}/config`, {
+          method: 'PATCH',
+          headers: authHeaders(owner.sessionToken, owner.csrfToken),
+          body: JSON.stringify({ appName: 'Concurrent Mutation' }),
+        }),
+        lockCtx.env
+      ),
+      lockCtx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/installations/${instId}/cancel`, {
+          method: 'POST',
+          headers: authHeaders(owner.sessionToken, owner.csrfToken),
+          body: JSON.stringify({ reason: 'Concurrent cancel' }),
+        }),
+        lockCtx.env
+      ),
+      lockCtx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/installations/${instId}/retry`, {
+          method: 'POST',
+          headers: authHeaders(owner.sessionToken, owner.csrfToken),
+          body: JSON.stringify({ idempotencyKey: 'conc-retry' }),
+        }),
+        lockCtx.env
+      ),
+    ]);
+    expect(concCfg.status).toBe(409);
+    expect(concCancel.status).toBe(409);
+    expect(concRetry.status).toBe(409);
+
+    // Simulate lock preemption by a new lock owner while Worker 1 was stalled
+    await lockCtx.env.DB.prepare(
+      `UPDATE application_installations
+       SET active_operation_lock = 'preempted-new-owner-lock',
+           active_lock_expires_at = ?
+       WHERE id = ? AND organization_id = ?`
+    )
+      .bind(new Date(Date.now() + 120_000).toISOString(), instId, owner.user.organizationId)
+      .run();
+
+    // Resume stalled Worker 1 -> MUST detect lost lock and abort with 409 INSTALLATION_LOCK_LOST without deploying
+    d1PauseResolve!();
+    const stalledExecRes = await execPromise;
+    expect(stalledExecRes.status).toBe(409);
+    expect(((await stalledExecRes.json()) as { code: string }).code).toBe('INSTALLATION_LOCK_LOST');
+
+    const postLossBatches = await lockCtx.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM deployment_batches WHERE organization_id = ?`)
+      .bind(owner.user.organizationId)
+      .first<{ cnt: number }>();
+    expect(postLossBatches?.cnt).toBe(0);
+
+    const rowAfterLoss = await lockCtx.env.DB.prepare(
+      `SELECT active_operation_lock, lifecycle_status FROM application_installations WHERE id = ?`
+    )
+      .bind(instId)
+      .first<{ active_operation_lock: string | null; lifecycle_status: string }>();
+    expect(rowAfterLoss?.active_operation_lock).toBe('preempted-new-owner-lock');
+    expect(rowAfterLoss?.lifecycle_status).toBe('provisioning');
+
+    // Clear mock lock cleanly
+    await lockCtx.env.DB.prepare(
+      `UPDATE application_installations SET active_operation_lock = NULL, active_lock_expires_at = NULL WHERE id = ?`
+    )
+      .bind(instId)
+      .run();
+
+    // 2. Concurrent stale provisioning claim CAS test in provisionMissingResources
+    const staleProjId = crypto.randomUUID();
+    await lockCtx.env.DB.prepare(
+      `INSERT INTO worker_projects (id, organization_id, name, slug, description, main_module, compatibility_date, compatibility_flags_json, observability_enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, 'Stale Prov', 'stale-prov', 'test', 'src/index.ts', '2026-01-01', '[]', 1, ?, ?, ?)`
+    )
+      .bind(staleProjId, owner.user.organizationId, owner.user.id, nowIso, nowIso)
+      .run();
+    await lockCtx.env.DB.prepare(
+      `INSERT INTO worker_bindings (id, organization_id, project_id, environment_name, cloudflare_account_id, binding_type, binding_name, metadata_json, approved_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'production', ?, 'd1', 'DB', '{"database_name":"cas-db"}', ?, ?, ?)`
+    )
+      .bind(crypto.randomUUID(), owner.user.organizationId, staleProjId, accountId, nowIso, nowIso, nowIso)
+      .run();
+    const staleRunId = crypto.randomUUID();
+    const expiredCreatedAt = new Date(Date.now() - 180_000).toISOString();
+    await lockCtx.env.DB.prepare(
+      `INSERT INTO deployment_provisioning_runs (id, organization_id, project_id, cloudflare_account_id, environment_name, plan_json, results_json, status, idempotency_key, created_by, created_at)
+       VALUES (?, ?, ?, ?, 'production', '{}', ?, 'running', 'stale-prov-cas-key', ?, ?)`
+    )
+      .bind(
+        staleRunId,
+        owner.user.organizationId,
+        staleProjId,
+        accountId,
+        JSON.stringify({ leaseOwner: 'crashed-worker-0', created: [], existingLinked: [] }),
+        owner.user.id,
+        expiredCreatedAt
+      )
+      .run();
+
+    d1CreateCalls = 0;
+    const [casA, casB] = await Promise.allSettled([
+      provisionMissingResources(lockCtx.env, {
+        organizationId: owner.user.organizationId,
+        userId: owner.user.id,
+        cloudflareAccountId: accountId,
+        projectId: staleProjId,
+        environmentName: 'production',
+        idempotencyKey: 'stale-prov-cas-key',
+      }),
+      provisionMissingResources(lockCtx.env, {
+        organizationId: owner.user.organizationId,
+        userId: owner.user.id,
+        cloudflareAccountId: accountId,
+        projectId: staleProjId,
+        environmentName: 'production',
+        idempotencyKey: 'stale-prov-cas-key',
+      }),
+    ]);
+    const fulfilledCount = [casA, casB].filter((r) => r.status === 'fulfilled').length;
+    const rejectedCount = [casA, casB].filter((r) => r.status === 'rejected').length;
+    expect(fulfilledCount).toBe(1);
+    expect(rejectedCount).toBe(1);
+    expect(d1CreateCalls).toBe(1);
+
+    // 3. retryInstallation must NOT flip deployNow = true if template is suspended/revoked
+    const secTplId = crypto.randomUUID();
+    const secVerId = crypto.randomUUID();
+    const secBp = {
+      ...bp,
+      resources: [],
+      secretDeclarations: [
+        { name: 'WEBHOOK_SECRET', description: 'Webhook key', required: true, placeholderHint: 'Enter webhook key' },
+      ],
+    };
+    const secChk = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(secBp)))))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    await lockCtx.env.DB.prepare(
+      `INSERT INTO application_templates (id, organization_id, source_type, slug, name, description, category, application_type, status, latest_version_number, latest_version_id, preview_compatible, created_by, created_at, updated_at)
+       VALUES (?, ?, 'organization', 'lock-sec-tpl', 'Lock Secret Template', 'Secret template', 'api', 'worker-api', 'published', 1, ?, 1, ?, ?, ?)`
+    )
+      .bind(secTplId, owner.user.organizationId, secVerId, owner.user.id, nowIso, nowIso)
+      .run();
+    await lockCtx.env.DB.prepare(
+      `INSERT INTO application_template_versions (id, template_id, organization_id, version_number, changelog, compatibility_requirements_json, blueprint_json, validation_json, checksum_sha256, is_published, published_by, published_at, created_at)
+       VALUES (?, ?, ?, 1, 'v1', ?, ?, ?, ?, 1, ?, ?, ?)`
+    )
+      .bind(secVerId, secTplId, owner.user.organizationId, JSON.stringify(secBp.compatibility), JSON.stringify(secBp), JSON.stringify({ valid: true, errors: [], warnings: [], preservedUnknownKeys: [], checkedAt: nowIso }), secChk, owner.user.id, nowIso, nowIso)
+      .run();
+
+    const deferStartRes = await lockCtx.app.fetch(
+      new Request('https://test.worker-manager.local/api/installations', {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({
+          templateId: secTplId,
+          cloudflareAccountId: accountId,
+          appName: 'Revoke Retry Test',
+        }),
+      }),
+      lockCtx.env
+    );
+    expect(deferStartRes.status).toBe(201);
+    const deferInstId = ((await deferStartRes.json()) as InstallationDetailResponse).installation.id;
+    const customSecretPlaintext = 'custom_unprefixed_webhook_key_99887766';
+    await lockCtx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${deferInstId}/config`, {
+        method: 'PATCH',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({
+          secrets: { WEBHOOK_SECRET: customSecretPlaintext },
+          deployNow: false,
+          currentStep: 6,
+          markAwaitingConfirmation: true,
+        }),
+      }),
+      lockCtx.env
+    );
+    const deferRev = await lockCtx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${deferInstId}/review`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({}),
+      }),
+      lockCtx.env
+    );
+    const deferDigest = ((await deferRev.json()) as InstallationDetailResponse).installation.reviewSummary!.confirmationDigest;
+    const execStageRes = await lockCtx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${deferInstId}/execute`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({ confirm: true, confirmationDigest: deferDigest, idempotencyKey: 'stage-before-revoke' }),
+      }),
+      lockCtx.env
+    );
+    expect(execStageRes.status).toBe(200);
+
+    // Suspend the template version and try /retry -> MUST reject 409 AND keep deployNow = false
+    await lockCtx.env.DB.prepare(`UPDATE application_templates SET status = 'archived' WHERE id = ?`).bind(secTplId).run();
+    const deniedRetry = await lockCtx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${deferInstId}/retry`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({ idempotencyKey: 'denied-revoked-retry' }),
+      }),
+      lockCtx.env
+    );
+    expect(deniedRetry.status).toBe(409);
+    const instAfterDeniedRetry = await lockCtx.env.DB.prepare(
+      `SELECT config_json FROM application_installations WHERE id = ?`
+    )
+      .bind(deferInstId)
+      .first<{ config_json: string }>();
+    expect((JSON.parse(instAfterDeniedRetry!.config_json) as { deployNow: boolean }).deployNow).toBe(false);
+
+    // Restore template, flip deployNow = true, trigger custom-secret error during putWorkerSecret -> ensure NO plaintext leak anywhere
+    await lockCtx.env.DB.prepare(`UPDATE application_templates SET status = 'published' WHERE id = ?`).bind(secTplId).run();
+    lockState.failSecretErrorWithCustomValue = customSecretPlaintext;
+
+    const retryLeakCheck = await lockCtx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${deferInstId}/retry`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({ idempotencyKey: 'custom-secret-leak-check' }),
+      }),
+      lockCtx.env
+    );
+    expect(retryLeakCheck.status).toBe(200);
+    expect(JSON.stringify(lockCtx.queue.messages)).not.toContain(customSecretPlaintext);
+    await drainQueue(lockCtx);
+
+    const detailAfterFail = await (
+      await lockCtx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/installations/${deferInstId}`, {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        lockCtx.env
+      )
+    ).text();
+    expect(detailAfterFail).not.toContain(customSecretPlaintext);
+    expect(detailAfterFail).toContain('[REDACTED]');
+
+    const allEventsText = JSON.stringify(
+      (
+        await lockCtx.env.DB.prepare(`SELECT summary, details_json FROM application_installation_events WHERE organization_id = ?`)
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    const allAuditsText = JSON.stringify(
+      (
+        await lockCtx.env.DB.prepare(`SELECT details_json FROM audit_logs WHERE organization_id = ?`)
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    const allDepsText = JSON.stringify(
+      (
+        await lockCtx.env.DB.prepare(`SELECT error_message, logs_json FROM deployments WHERE organization_id = ?`)
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    expect(allEventsText).not.toContain(customSecretPlaintext);
+    expect(allAuditsText).not.toContain(customSecretPlaintext);
+    expect(allDepsText).not.toContain(customSecretPlaintext);
+  });
+
+  it('redacts 1-, 2-, and 3-character secrets, special characters, overlapping values, and repeats without corrupting unrelated text', () => {
+    const specialRegexSecret = '^$.*+?()[]{}|\\';
+    const input = [
+      'Error 400 at 2026-12-01T21:49:02Z for project_id=proj_1:',
+      'short values "q", $!, $!$!, z9x, z9x;',
+      'overlapping ab abc abcd abcdef value=cdef;',
+      'partial a$b$c;',
+      `special=${specialRegexSecret} repeat=${specialRegexSecret};`,
+      'existing=[REDACTED] [REDACTED_API_KEY];',
+      'url=https://my-app.workers.dev/status failed!',
+    ].join(' ');
+
+    const knownSecrets = [
+      'q',
+      '$!',
+      'z9x',
+      'ab',
+      'abc',
+      'abcd',
+      'cdef',
+      'a$b',
+      'b$c',
+      specialRegexSecret,
+      '[',
+      ']',
+      'RED',
+      'API',
+      'id',
+    ];
+
+    const scrubbed = redactKnownSecrets(input, knownSecrets);
+
+    expect(scrubbed).not.toContain('"q"');
+    expect(scrubbed).not.toContain('$!');
+    expect(scrubbed).not.toContain('z9x');
+    expect(scrubbed).not.toContain(' ab ');
+    expect(scrubbed).not.toContain(' abc ');
+    expect(scrubbed).not.toContain('abcd');
+    expect(scrubbed).not.toContain('cdef');
+    expect(scrubbed).not.toContain('a$b');
+    expect(scrubbed).not.toContain('b$c');
+    expect(scrubbed).not.toContain(specialRegexSecret);
+
+    // Must preserve unrelated application identifiers, URLs, timestamps, HTTP codes, words, and existing placeholders
+    expect(scrubbed).toContain('Error 400 at 2026-12-01T21:49:02Z');
+    expect(scrubbed).toContain('project_id=proj_1');
+    expect(scrubbed).toContain('existing=[REDACTED] [REDACTED_API_KEY]');
+    expect(scrubbed).toContain('url=https://my-app.workers.dev/status failed!');
+
+    // JSON property keys must remain intact while matching values are redacted
+    const structured = redactKnownSecretsInValue(
+      {
+        id: 'id',
+        error: 'Cloudflare failed for "q" and $! ($!) with z9x',
+        nested: [{ token: 'z9x', url: 'https://my-app.workers.dev/id-check' }],
+      },
+      knownSecrets
+    ) as {
+      id: string;
+      error: string;
+      nested: Array<{ token: string; url: string }>;
+    };
+
+    expect(structured.id).toBe('[REDACTED]');
+    expect(structured.error).toBe('Cloudflare failed for "[REDACTED]" and [REDACTED] ([REDACTED]) with [REDACTED]');
+    expect(structured.nested[0].token).toBe('[REDACTED]');
+    expect(structured.nested[0].url).toBe('https://my-app.workers.dev/[REDACTED]-check');
+
+    // JSON text string scrubbing must preserve JSON property keys like "id":
+    const jsonStringScrubbed = redactKnownSecrets('{"id":"id","status":"failed","url":"https://my-app.workers.dev"}', ['id']);
+    expect(jsonStringScrubbed).toBe('{"id":"[REDACTED]","status":"failed","url":"https://my-app.workers.dev"}');
+  });
+
+  it('prevents 1-, 2-, and 3-character secret leakage across Phase E API responses, events, audits, deployments, DLQ, and queues while preserving encryption and recovery', async () => {
+    const nowIso = new Date().toISOString();
+    const s1 = 'q';
+    const s2 = '$!';
+    const s3 = 'z9x';
+
+    const state = {
+      cfAccountId: 'bb'.repeat(16),
+      workersDevSubdomain: 'short-secret-e2e',
+      failSecretPut: true,
+      uploadedSecrets: new Map<string, string>(),
+    };
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(urlStr);
+      const method = (init?.method || 'GET').toUpperCase();
+      const cfJson = (result: unknown, status = 200) =>
+        new Response(JSON.stringify({ success: true, errors: [], messages: [], result }), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      if (url.hostname === 'api.cloudflare.com') {
+        const p = url.pathname.replace(/^\/client\/v4/, '');
+        if (p === '/user/tokens/verify') return cfJson({ id: 'tok-short-sec', status: 'active' });
+        if (p === `/accounts/${state.cfAccountId}` && method === 'GET') {
+          return cfJson({ id: state.cfAccountId, name: 'Short Secret Account', settings: {} });
+        }
+        if (p === `/accounts/${state.cfAccountId}/workers/subdomain`) {
+          return cfJson({ subdomain: state.workersDevSubdomain });
+        }
+        if (p === `/accounts/${state.cfAccountId}/workers/scripts` && method === 'GET') {
+          return cfJson([]);
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+$/.test(p)) {
+          if (method === 'GET') {
+            return new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: 'Not found' }] }), {
+              status: 404,
+            });
+          }
+          return cfJson({ id: 'short-secret-app', etag: 'etag-short-1' });
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+\/secrets$/.test(p) && method === 'PUT') {
+          const body = JSON.parse(String(init?.body || '{}')) as { name: string; text: string };
+          if (state.failSecretPut) {
+            return new Response(
+              JSON.stringify({
+                success: false,
+                errors: [
+                  {
+                    code: 10011,
+                    message: `Invalid secret on project_id at https://short-secret-app.${state.workersDevSubdomain}.workers.dev: "q" ($!) z9x; repeated q, $!, $!$!, z9x`,
+                  },
+                ],
+                result: null,
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          state.uploadedSecrets.set(body.name, body.text);
+          return cfJson({ name: body.name, type: 'secret_text' });
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+\/versions$/.test(p)) {
+          return cfJson({ items: [{ id: 'ver-short-1' }] });
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+\/deployments$/.test(p)) {
+          return cfJson({ deployments: [] });
+        }
+        if (/^\/accounts\/[^/]+\/workers\/scripts\/[^/]+\/subdomain$/.test(p)) {
+          return cfJson({ enabled: true });
+        }
+      }
+      if (url.hostname.endsWith('.workers.dev')) {
+        return new Response('ok', { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const ctx = createTestEnv(mockFetch);
+    cleanups.push(ctx.cleanup);
+
+    const owner = await registerTestUser(ctx.app, ctx.env, {
+      email: 'short-secret-owner@example.com',
+      fullName: 'Short Secret Owner',
+    });
+    const cfConnId = await verifyEmailAndConnectAccount(ctx, owner, state.cfAccountId);
+
+    const tplId = crypto.randomUUID();
+    const verId = crypto.randomUUID();
+    const bp = {
+      category: 'api',
+      applicationType: 'worker-api',
+      compatibility: { runtime: 'cloudflare-workers', framework: 'Hono', minCompatibilityDate: '2025-01-01', previewCompatible: true },
+      runtime: { mainModule: 'src/index.ts', compatibilityDate: '2026-01-01', compatibilityFlags: [], observabilityEnabled: true },
+      wrangler: { format: 'toml', preservedUnknown: {} },
+      resources: [],
+      envVars: [
+        { name: 'LOG_LEVEL', description: 'Log level', required: false, defaultValue: 'info' },
+      ],
+      secretDeclarations: [
+        { name: 'ONE_CHAR_KEY', description: '1-char key', required: true, placeholderHint: 'enter 1-char' },
+        { name: 'TWO_CHAR_KEY', description: '2-char key', required: true, placeholderHint: 'enter 2-char' },
+        { name: 'THREE_CHAR_KEY', description: '3-char key', required: true, placeholderHint: 'enter 3-char' },
+      ],
+      routing: { mode: 'workers_dev', supportsWorkersDev: true },
+      deploymentSettings: { defaultEnvironment: 'production', deployMode: 'create-new', autoCreateInitialRevision: true },
+      gitReference: null,
+      parameters: [],
+      starterFiles: [{ filePath: 'src/index.ts', contentText: 'export default { fetch() { return new Response("ok"); } };' }],
+      setupInstructions: '',
+    };
+    const chk = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(bp)))))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    await ctx.env.DB.prepare(
+      `INSERT INTO application_templates (id, organization_id, source_type, slug, name, description, category, application_type, status, latest_version_number, latest_version_id, preview_compatible, created_by, created_at, updated_at)
+       VALUES (?, ?, 'organization', 'short-sec-tpl', 'Short Secret Template', 'Short secret e2e template', 'api', 'worker-api', 'published', 1, ?, 1, ?, ?, ?)`
+    )
+      .bind(tplId, owner.user.organizationId, verId, owner.user.id, nowIso, nowIso)
+      .run();
+    await ctx.env.DB.prepare(
+      `INSERT INTO application_template_versions (id, template_id, organization_id, version_number, changelog, compatibility_requirements_json, blueprint_json, validation_json, checksum_sha256, is_published, published_by, published_at, created_at)
+       VALUES (?, ?, ?, 1, 'v1', ?, ?, ?, ?, 1, ?, ?, ?)`
+    )
+      .bind(
+        verId,
+        tplId,
+        owner.user.organizationId,
+        JSON.stringify(bp.compatibility),
+        JSON.stringify(bp),
+        JSON.stringify({ valid: true, errors: [], warnings: [], preservedUnknownKeys: [], checkedAt: nowIso }),
+        chk,
+        owner.user.id,
+        nowIso,
+        nowIso
+      )
+      .run();
+
+    const startRes = await ctx.app.fetch(
+      new Request('https://test.worker-manager.local/api/installations', {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({
+          templateId: tplId,
+          cloudflareAccountId: cfConnId,
+          appName: 'Short Secret App',
+          scriptName: 'short-secret-app',
+        }),
+      }),
+      ctx.env
+    );
+    expect(startRes.status).toBe(201);
+    const instId = ((await startRes.json()) as InstallationDetailResponse).installation.id;
+
+    const configRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${instId}/config`, {
+        method: 'PATCH',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({
+          secrets: {
+            ONE_CHAR_KEY: s1,
+            TWO_CHAR_KEY: s2,
+            THREE_CHAR_KEY: s3,
+          },
+          deployNow: true,
+          currentStep: 6,
+          markAwaitingConfirmation: true,
+        }),
+      }),
+      ctx.env
+    );
+    expect(configRes.status).toBe(200);
+    const configBodyText = await configRes.text();
+    expect(configBodyText).not.toContain(`"${s1}"`);
+    expect(configBodyText).not.toContain(s2);
+    expect(configBodyText).not.toContain(s3);
+
+    const revRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${instId}/review`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({}),
+      }),
+      ctx.env
+    );
+    expect(revRes.status).toBe(200);
+    const digest = ((await revRes.json()) as InstallationDetailResponse).installation.reviewSummary!.confirmationDigest;
+
+    const execRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${instId}/execute`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({
+          confirm: true,
+          confirmationDigest: digest,
+          idempotencyKey: 'short-secret-exec-1',
+        }),
+      }),
+      ctx.env
+    );
+    expect(execRes.status).toBe(200);
+
+    // Queue message itself must not leak any secret
+    const queuedPayloadText = JSON.stringify(ctx.queue.messages);
+    expect(queuedPayloadText).not.toContain(`"${s1}"`);
+    expect(queuedPayloadText).not.toContain(s2);
+    expect(queuedPayloadText).not.toContain(s3);
+
+    await drainQueue(ctx);
+
+    const detailRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${instId}`, {
+        headers: { Cookie: `wm_session=${owner.sessionToken}` },
+      }),
+      ctx.env
+    );
+    expect(detailRes.status).toBe(200);
+    const detailText = await detailRes.text();
+    const detail = JSON.parse(detailText) as InstallationDetailResponse;
+    expect(detail.installation.lifecycleStatus).toBe('partially_installed');
+    expect(detail.installation.lastErrorMessage).toBeTruthy();
+
+    // Ensure 1-, 2-, and 3-char secrets did NOT leak into API response, and unrelated text was NOT corrupted
+    expect(detailText).not.toContain(`\\"${s1}\\"`);
+    expect(detailText).not.toContain(` ${s1},`);
+    expect(detailText).not.toContain(s2);
+    expect(detailText).not.toContain(s3);
+    expect(detail.installation.lastErrorMessage!).not.toContain(`"${s1}"`);
+    expect(detail.installation.lastErrorMessage!).not.toContain(` ${s1},`);
+    expect(detail.installation.lastErrorMessage!).not.toContain(s2);
+    expect(detail.installation.lastErrorMessage!).not.toContain(s3);
+    expect(detail.installation.lastErrorMessage!).toContain('[REDACTED]');
+    expect(detail.installation.lastErrorMessage!).toContain('project_id');
+    expect(detail.installation.lastErrorMessage!).toContain(`https://short-secret-app.${state.workersDevSubdomain}.workers.dev`);
+
+    const sitesText = await (
+      await ctx.app.fetch(
+        new Request('https://test.worker-manager.local/api/sites', {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        ctx.env
+      )
+    ).text();
+    expect(sitesText).not.toContain(s2);
+    expect(sitesText).not.toContain(s3);
+
+    const eventsText = JSON.stringify(
+      (
+        await ctx.env.DB.prepare(
+          `SELECT summary, details_json FROM application_installation_events WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    const auditsText = JSON.stringify(
+      (
+        await ctx.env.DB.prepare(`SELECT details_json FROM audit_logs WHERE organization_id = ?`)
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    const depsText = JSON.stringify(
+      (
+        await ctx.env.DB.prepare(
+          `SELECT error_message, logs_json FROM deployments WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    const attemptsText = JSON.stringify(
+      (
+        await ctx.env.DB.prepare(
+          `SELECT error_message FROM deployment_attempts WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    const dlqText = JSON.stringify(
+      (
+        await ctx.env.DB.prepare(
+          `SELECT error_message, payload_json FROM deployment_dlq WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    const alertsText = JSON.stringify(
+      (
+        await ctx.env.DB.prepare(
+          `SELECT title, payload_json, error_message FROM alert_deliveries WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+    const installationsText = JSON.stringify(
+      (
+        await ctx.env.DB.prepare(
+          `SELECT last_error_message, step_results_json, config_json FROM application_installations WHERE organization_id = ?`
+        )
+          .bind(owner.user.organizationId)
+          .all()
+      ).results
+    );
+
+    for (const persisted of [eventsText, auditsText, depsText, attemptsText, dlqText, alertsText, installationsText]) {
+      expect(persisted).not.toContain(`"${s1}"`);
+      expect(persisted).not.toContain(`\\"${s1}\\"`);
+      expect(persisted).not.toContain(` ${s1},`);
+      expect(persisted).not.toContain(s2);
+      expect(persisted).not.toContain(s3);
+    }
+    expect(depsText).toContain('[REDACTED]');
+    expect(attemptsText).toContain('[REDACTED]');
+    expect(dlqText).toContain('[REDACTED]');
+    expect(eventsText).toContain('[REDACTED]');
+    expect(installationsText).toContain('[REDACTED]');
+
+    // Staged installation secrets must still remain encrypted cleanly for recovery
+    state.failSecretPut = false;
+    const retryRes = await ctx.app.fetch(
+      new Request(`https://test.worker-manager.local/api/installations/${instId}/retry`, {
+        method: 'POST',
+        headers: authHeaders(owner.sessionToken, owner.csrfToken),
+        body: JSON.stringify({ idempotencyKey: 'short-secret-retry-1' }),
+      }),
+      ctx.env
+    );
+    expect(retryRes.status).toBe(200);
+    await drainQueue(ctx);
+
+    const recovered = (await (
+      await ctx.app.fetch(
+        new Request(`https://test.worker-manager.local/api/installations/${instId}`, {
+          headers: { Cookie: `wm_session=${owner.sessionToken}` },
+        }),
+        ctx.env
+      )
+    ).json()) as InstallationDetailResponse;
+
+    expect(recovered.installation.lifecycleStatus).toBe('installed');
+    expect(state.uploadedSecrets.get('ONE_CHAR_KEY')).toBe(s1);
+    expect(state.uploadedSecrets.get('TWO_CHAR_KEY')).toBe(s2);
+    expect(state.uploadedSecrets.get('THREE_CHAR_KEY')).toBe(s3);
+  });
 });
+

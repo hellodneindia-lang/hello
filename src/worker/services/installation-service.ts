@@ -1,4 +1,12 @@
-import { encryptSecret, generateSecureToken, generateUuid, redactSecrets, sha256Hex } from '../crypto';
+import {
+  encryptSecret,
+  generateSecureToken,
+  generateUuid,
+  redactKnownSecrets,
+  redactKnownSecretsInValue,
+  redactSecrets,
+  sha256Hex,
+} from '../crypto';
 import {
   decryptSecretWithEnv,
   getEncryptionKey,
@@ -49,6 +57,7 @@ import {
 import { applyNormalizedWranglerConfig, provisionMissingResources } from './wrangler-config';
 
 const ACTIVE_LOCK_TTL_MS = 120_000;
+const LOCK_HEARTBEAT_INTERVAL_MS = 20_000;
 
 const RESOURCE_PURPOSE_DESCRIPTIONS: Record<string, string> = {
   d1: 'Serverless SQLite database (Cloudflare D1) for relational application data.',
@@ -458,11 +467,17 @@ async function recordInstallationEvent(
     summary: string;
     details?: Record<string, unknown>;
     actorUserId?: string | null;
+    knownSecrets?: Iterable<string>;
   }
 ): Promise<void> {
   const now = new Date().toISOString();
-  const safeSummary = redactSecrets(params.summary).slice(0, 1000);
-  const safeDetailsJson = redactSecrets(JSON.stringify(params.details || {}));
+  const safeSummary = (
+    params.knownSecrets ? redactKnownSecrets(params.summary, params.knownSecrets) : redactSecrets(params.summary)
+  ).slice(0, 1000);
+  const safeDetailsObj = params.knownSecrets
+    ? redactKnownSecretsInValue(params.details || {}, params.knownSecrets)
+    : redactKnownSecretsInValue(params.details || {}, []);
+  const safeDetailsJson = JSON.stringify(safeDetailsObj);
   await env.DB.prepare(
     `INSERT INTO application_installation_events (
       id, organization_id, installation_id, event_type, from_status, to_status,
@@ -484,6 +499,67 @@ async function recordInstallationEvent(
       now
     )
     .run();
+}
+
+async function loadInstallationKnownSecrets(
+  env: WorkerEnv,
+  organizationId: string,
+  installationId: string,
+  projectId?: string | null
+): Promise<string[]> {
+  const plaintexts: string[] = [];
+  const staged = await env.DB.prepare(
+    `SELECT encrypted_value, value_iv
+     FROM application_installation_secrets
+     WHERE organization_id = ? AND installation_id = ?`
+  )
+    .bind(organizationId, installationId)
+    .all<{ encrypted_value: string; value_iv: string }>();
+  for (const row of staged.results) {
+    try {
+      const val = await decryptSecretWithEnv(row.encrypted_value, row.value_iv, env);
+      if (val) plaintexts.push(val);
+    } catch {
+      // Ignore undecryptable rows while scrubbing error output
+    }
+  }
+  if (projectId) {
+    const bindings = await env.DB.prepare(
+      `SELECT encrypted_value, value_iv
+       FROM worker_bindings
+       WHERE organization_id = ? AND project_id = ? AND binding_type = 'secret_text'
+         AND encrypted_value IS NOT NULL AND value_iv IS NOT NULL`
+    )
+      .bind(organizationId, projectId)
+      .all<{ encrypted_value: string; value_iv: string }>();
+    for (const row of bindings.results) {
+      try {
+        const val = await decryptSecretWithEnv(row.encrypted_value, row.value_iv, env);
+        if (val) plaintexts.push(val);
+      } catch {
+        // Ignore undecryptable rows while scrubbing error output
+      }
+    }
+  }
+  return plaintexts;
+}
+
+async function scrubInstallationText(
+  env: WorkerEnv,
+  text: string,
+  organizationId: string,
+  installationId: string,
+  projectId?: string | null,
+  extraSecrets?: Iterable<string>
+): Promise<string> {
+  if (!text) return '';
+  const loaded = await loadInstallationKnownSecrets(env, organizationId, installationId, projectId);
+  try {
+    const combined = extraSecrets ? [...extraSecrets, ...loaded] : loaded;
+    return redactKnownSecrets(text, combined);
+  } finally {
+    loaded.length = 0;
+  }
 }
 
 async function acquireInstallationLock(
@@ -515,6 +591,49 @@ async function acquireInstallationLock(
   return lockId;
 }
 
+async function renewInstallationLock(
+  env: WorkerEnv,
+  organizationId: string,
+  installationId: string,
+  lockId: string
+): Promise<boolean> {
+  const expiresIso = new Date(Date.now() + ACTIVE_LOCK_TTL_MS).toISOString();
+  const res = await env.DB.prepare(
+    `UPDATE application_installations
+     SET active_lock_expires_at = ?
+     WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
+  )
+    .bind(expiresIso, installationId, organizationId, lockId)
+    .run();
+  return Number(res.meta?.changes ?? 0) === 1;
+}
+
+async function assertInstallationLockHeld(
+  env: WorkerEnv,
+  organizationId: string,
+  installationId: string,
+  lockId: string
+): Promise<void> {
+  const held = await renewInstallationLock(env, organizationId, installationId, lockId);
+  if (!held) {
+    throw new InstallationServiceError(
+      'Installation operation lock was lost to another concurrent operation before completion.',
+      409,
+      'INSTALLATION_LOCK_LOST'
+    );
+  }
+}
+
+function assertLockUpdateApplied(result: { meta?: { changes?: number } } | null | undefined): void {
+  if (Number(result?.meta?.changes ?? 0) !== 1) {
+    throw new InstallationServiceError(
+      'Installation operation lock was lost to another concurrent operation.',
+      409,
+      'INSTALLATION_LOCK_LOST'
+    );
+  }
+}
+
 async function releaseInstallationLock(
   env: WorkerEnv,
   organizationId: string,
@@ -529,6 +648,36 @@ async function releaseInstallationLock(
     .bind(installationId, organizationId, lockId)
     .run()
     .catch(() => undefined);
+}
+
+async function withInstallationLock<T>(
+  env: WorkerEnv,
+  organizationId: string,
+  installationId: string,
+  fn: (lockId: string) => Promise<T>
+): Promise<T> {
+  const lockId = await acquireInstallationLock(env, organizationId, installationId);
+  let stopped = false;
+  let renewing = false;
+  const timer = setInterval(() => {
+    if (stopped || renewing) return;
+    renewing = true;
+    void renewInstallationLock(env, organizationId, installationId, lockId)
+      .catch(() => false)
+      .finally(() => {
+        renewing = false;
+      });
+  }, LOCK_HEARTBEAT_INTERVAL_MS);
+  if (typeof (timer as { unref?: () => void }).unref === 'function') {
+    (timer as { unref: () => void }).unref();
+  }
+  try {
+    return await fn(lockId);
+  } finally {
+    stopped = true;
+    clearInterval(timer);
+    await releaseInstallationLock(env, organizationId, installationId, lockId);
+  }
 }
 
 async function getStagedSecretNames(
@@ -747,126 +896,108 @@ export async function syncInstallationRuntimeState(
     return row;
   }
 
-  let lockId: string | null = null;
   try {
-    lockId = await acquireInstallationLock(env, orgId, instId);
-  } catch {
-    // Another operation or poll holds the lock — return current snapshot safely without overwriting state
-    const current = await env.DB.prepare(
-      `SELECT * FROM application_installations WHERE id = ? AND organization_id = ?`
-    )
-      .bind(instId, orgId)
-      .first<Record<string, unknown>>();
-    return current || row;
-  }
-
-  try {
-    const freshRow = await env.DB.prepare(
-      `SELECT * FROM application_installations WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
-    )
-      .bind(instId, orgId, lockId)
-      .first<Record<string, unknown>>();
-    if (!freshRow) return row;
-
-    const freshStatus = String(freshRow.lifecycle_status) as InstallationLifecycleStatus;
-    if (freshStatus !== 'deploying' && freshStatus !== 'verifying') {
-      return freshRow;
-    }
-
-    const projectId = freshRow.project_id ? String(freshRow.project_id) : null;
-    const stepResults = safeJsonParse<Record<string, InstallationStepOutcome>>(freshRow.step_results_json, {});
-    const now = new Date().toISOString();
-
-    if (dep.status === 'Failed' || dep.status === 'Cancelled') {
-      const safeErr = redactSecrets(dep.error_message || `Deployment ${dep.status.toLowerCase()}.`);
-      const nextStatus: InstallationLifecycleStatus = projectId ? 'partially_installed' : 'failed';
-      delete stepResults.pendingDeployBatchKey;
-      stepResults.deployStep = {
-        status: 'failed',
-        summary: safeErr,
-        updatedAt: now,
-        details: { deploymentId: dep.id, deploymentStatus: dep.status },
-      };
-      const guidance = translateTechnicalError(safeErr)?.recoverySteps || [
-        'Inspect deployment logs and fix any account permissions or binding issues before retrying.',
-      ];
-      const upd = await env.DB.prepare(
-        `UPDATE application_installations
-         SET lifecycle_status = ?, step_results_json = ?, last_error_code = ?, last_error_message = ?,
-             last_error_guidance_json = ?, updated_at = ?
-         WHERE id = ? AND organization_id = ? AND active_operation_lock = ? AND lifecycle_status IN ('deploying', 'verifying')`
+    return await withInstallationLock(env, orgId, instId, async (lockId) => {
+      const freshRow = await env.DB.prepare(
+        `SELECT * FROM application_installations WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
       )
-        .bind(
-          nextStatus,
-          JSON.stringify(stepResults),
-          dep.status === 'Cancelled' ? 'DEPLOYMENT_CANCELLED' : 'DEPLOYMENT_FAILED',
-          safeErr,
-          JSON.stringify(guidance),
-          now,
-          instId,
-          orgId,
-          lockId
-        )
-        .run();
-
-      if (Number(upd.meta?.changes ?? 0) === 1) {
-        await recordInstallationEvent(env, {
-          organizationId: orgId,
-          installationId: instId,
-          eventType: 'deployment.failed',
-          fromStatus: freshStatus,
-          toStatus: nextStatus,
-          stepNumber: 7,
-          status: 'error',
-          summary: safeErr,
-          details: { deploymentId: dep.id },
-        });
-      }
-
-      const refreshed = await env.DB.prepare(
-        `SELECT * FROM application_installations WHERE id = ? AND organization_id = ?`
-      )
-        .bind(instId, orgId)
+        .bind(instId, orgId, lockId)
         .first<Record<string, unknown>>();
-      return refreshed || freshRow;
-    }
+      if (!freshRow) return row;
 
-    if (dep.status === 'Success') {
-      let resolvedUrl = freshRow.deployment_url ? String(freshRow.deployment_url) : dep.workers_dev_url || null;
-      if (!resolvedUrl && projectId) {
-        const healthSummary = await getApplicationHealthSummary(env, orgId, projectId).catch(() => null);
-        resolvedUrl = healthSummary?.candidateUrls[0]?.url || null;
+      const freshStatus = String(freshRow.lifecycle_status) as InstallationLifecycleStatus;
+      if (freshStatus !== 'deploying' && freshStatus !== 'verifying') {
+        return freshRow;
       }
 
-      delete stepResults.pendingDeployBatchKey;
-      stepResults.deployStep = {
-        status: 'completed',
-        summary: resolvedUrl ? `Deployed Worker to ${resolvedUrl}.` : 'Deployment succeeded on Cloudflare Workers.',
-        updatedAt: dep.completed_at || now,
-        details: { deploymentId: dep.id, deploymentUrl: resolvedUrl },
-      };
+      const projectId = freshRow.project_id ? String(freshRow.project_id) : null;
+      const stepResults = safeJsonParse<Record<string, InstallationStepOutcome>>(freshRow.step_results_json, {});
+      const now = new Date().toISOString();
 
-      const existingHealth = freshRow.health_check_id
-        ? await env.DB.prepare(
-            `SELECT id, check_status, target_url, error_message, checked_at
-             FROM application_health_checks WHERE id = ? AND organization_id = ?`
+      if (dep.status === 'Failed' || dep.status === 'Cancelled') {
+        const knownSecrets = await loadInstallationKnownSecrets(env, orgId, instId, projectId);
+        try {
+          const safeErr = redactKnownSecrets(
+            dep.error_message || `Deployment ${dep.status.toLowerCase()}.`,
+            knownSecrets
+          );
+          const nextStatus: InstallationLifecycleStatus = projectId ? 'partially_installed' : 'failed';
+          delete stepResults.pendingDeployBatchKey;
+          stepResults.deployStep = {
+            status: 'failed',
+            summary: safeErr,
+            updatedAt: now,
+            details: { deploymentId: dep.id, deploymentStatus: dep.status },
+          };
+          const guidance = translateTechnicalError(safeErr)?.recoverySteps || [
+            'Inspect deployment logs and fix any account permissions or binding issues before retrying.',
+          ];
+          const upd = await env.DB.prepare(
+            `UPDATE application_installations
+             SET lifecycle_status = ?, step_results_json = ?, last_error_code = ?, last_error_message = ?,
+                 last_error_guidance_json = ?, updated_at = ?
+             WHERE id = ? AND organization_id = ? AND active_operation_lock = ? AND lifecycle_status IN ('deploying', 'verifying')`
           )
-            .bind(String(freshRow.health_check_id), orgId)
-            .first<{
-              id: string;
-              check_status: string;
-              target_url: string;
-              error_message: string | null;
-              checked_at: string;
-            }>()
-        : projectId
+            .bind(
+              nextStatus,
+              JSON.stringify(stepResults),
+              dep.status === 'Cancelled' ? 'DEPLOYMENT_CANCELLED' : 'DEPLOYMENT_FAILED',
+              safeErr,
+              JSON.stringify(guidance),
+              now,
+              instId,
+              orgId,
+              lockId
+            )
+            .run();
+
+          if (Number(upd.meta?.changes ?? 0) === 1) {
+            await recordInstallationEvent(env, {
+              organizationId: orgId,
+              installationId: instId,
+              eventType: 'deployment.failed',
+              fromStatus: freshStatus,
+              toStatus: nextStatus,
+              stepNumber: 7,
+              status: 'error',
+              summary: safeErr,
+              details: { deploymentId: dep.id },
+              knownSecrets,
+            });
+          }
+        } finally {
+          knownSecrets.length = 0;
+        }
+
+        const refreshed = await env.DB.prepare(
+          `SELECT * FROM application_installations WHERE id = ? AND organization_id = ?`
+        )
+          .bind(instId, orgId)
+          .first<Record<string, unknown>>();
+        return refreshed || freshRow;
+      }
+
+      if (dep.status === 'Success') {
+        let resolvedUrl = freshRow.deployment_url ? String(freshRow.deployment_url) : dep.workers_dev_url || null;
+        if (!resolvedUrl && projectId) {
+          const healthSummary = await getApplicationHealthSummary(env, orgId, projectId).catch(() => null);
+          resolvedUrl = healthSummary?.candidateUrls[0]?.url || null;
+        }
+
+        delete stepResults.pendingDeployBatchKey;
+        stepResults.deployStep = {
+          status: 'completed',
+          summary: resolvedUrl ? `Deployed Worker to ${resolvedUrl}.` : 'Deployment succeeded on Cloudflare Workers.',
+          updatedAt: dep.completed_at || now,
+          details: { deploymentId: dep.id, deploymentUrl: resolvedUrl },
+        };
+
+        const existingHealth = freshRow.health_check_id
           ? await env.DB.prepare(
               `SELECT id, check_status, target_url, error_message, checked_at
-               FROM application_health_checks
-               WHERE organization_id = ? AND project_id = ? AND checked_at >= ?
-               ORDER BY checked_at DESC, rowid DESC LIMIT 1`
+               FROM application_health_checks WHERE id = ? AND organization_id = ?`
             )
-              .bind(orgId, projectId, dep.created_at)
+              .bind(String(freshRow.health_check_id), orgId)
               .first<{
                 id: string;
                 check_status: string;
@@ -874,109 +1005,138 @@ export async function syncInstallationRuntimeState(
                 error_message: string | null;
                 checked_at: string;
               }>()
-          : null;
+          : projectId
+            ? await env.DB.prepare(
+                `SELECT id, check_status, target_url, error_message, checked_at
+                 FROM application_health_checks
+                 WHERE organization_id = ? AND project_id = ? AND checked_at >= ?
+                 ORDER BY checked_at DESC, rowid DESC LIMIT 1`
+              )
+                .bind(orgId, projectId, dep.created_at)
+                .first<{
+                  id: string;
+                  check_status: string;
+                  target_url: string;
+                  error_message: string | null;
+                  checked_at: string;
+                }>()
+            : null;
 
-      if (existingHealth) {
-        if (existingHealth.check_status === 'succeeded') {
-          stepResults.verifyStep = {
-            status: 'completed',
-            summary: `Verified live endpoint (${existingHealth.target_url}).`,
-            updatedAt: existingHealth.checked_at,
-            details: { healthCheckId: existingHealth.id, checkStatus: existingHealth.check_status },
-          };
-          const upd = await env.DB.prepare(
+        if (existingHealth) {
+          if (existingHealth.check_status === 'succeeded') {
+            stepResults.verifyStep = {
+              status: 'completed',
+              summary: `Verified live endpoint (${existingHealth.target_url}).`,
+              updatedAt: existingHealth.checked_at,
+              details: { healthCheckId: existingHealth.id, checkStatus: existingHealth.check_status },
+            };
+            const upd = await env.DB.prepare(
+              `UPDATE application_installations
+               SET lifecycle_status = 'installed', current_step = 8, deployment_url = ?, health_check_id = ?,
+                   step_results_json = ?, last_error_code = NULL, last_error_message = NULL,
+                   last_error_guidance_json = '[]', completed_at = ?, updated_at = ?
+               WHERE id = ? AND organization_id = ? AND active_operation_lock = ? AND lifecycle_status IN ('deploying', 'verifying')`
+            )
+              .bind(resolvedUrl, existingHealth.id, JSON.stringify(stepResults), now, now, instId, orgId, lockId)
+              .run();
+            if (Number(upd.meta?.changes ?? 0) === 1) {
+              await env.DB.prepare(
+                `DELETE FROM application_installation_secrets WHERE organization_id = ? AND installation_id = ?`
+              )
+                .bind(orgId, instId)
+                .run();
+              await recordInstallationEvent(env, {
+                organizationId: orgId,
+                installationId: instId,
+                eventType: 'installation.completed',
+                fromStatus: freshStatus,
+                toStatus: 'installed',
+                stepNumber: 8,
+                status: 'success',
+                summary: `Application installed and verified live at ${existingHealth.target_url}.`,
+                details: { healthCheckId: existingHealth.id },
+                actorUserId: options?.actorUserId ?? (freshRow.confirmed_by ? String(freshRow.confirmed_by) : null),
+              });
+            }
+          } else {
+            const msg = existingHealth.error_message
+              ? await scrubInstallationText(env, existingHealth.error_message, orgId, instId, projectId)
+              : `Worker deployed, but live health verification returned "${existingHealth.check_status}".`;
+            stepResults.verifyStep = {
+              status: 'failed',
+              summary: msg,
+              updatedAt: existingHealth.checked_at,
+              details: { healthCheckId: existingHealth.id, checkStatus: existingHealth.check_status },
+            };
+            await env.DB.prepare(
+              `UPDATE application_installations
+               SET lifecycle_status = 'partially_installed', current_step = 8, deployment_url = ?, health_check_id = ?,
+                   step_results_json = ?, last_error_code = 'HEALTH_CHECK_FAILED', last_error_message = ?,
+                   last_error_guidance_json = ?, updated_at = ?
+               WHERE id = ? AND organization_id = ? AND active_operation_lock = ? AND lifecycle_status IN ('deploying', 'verifying')`
+            )
+              .bind(
+                resolvedUrl,
+                existingHealth.id,
+                JSON.stringify(stepResults),
+                msg,
+                JSON.stringify(['Inspect Website Health & Diagnostics and re-run verification once DNS or Worker responses stabilize.']),
+                now,
+                instId,
+                orgId,
+                lockId
+              )
+              .run();
+          }
+        } else if (projectId && options?.canAutoVerify) {
+          const configRaw = safeJsonParse<Partial<InstallationConfigState>>(freshRow.config_json, {});
+          const config = normalizeConfigState(configRaw);
+          const actorUserId = options.actorUserId || String(freshRow.confirmed_by || freshRow.updated_by || freshRow.created_by || orgId);
+          const verStartUpd = await env.DB.prepare(
             `UPDATE application_installations
-             SET lifecycle_status = 'installed', current_step = 8, deployment_url = ?, health_check_id = ?,
-                 step_results_json = ?, last_error_code = NULL, last_error_message = NULL,
-                 last_error_guidance_json = '[]', completed_at = ?, updated_at = ?
+             SET lifecycle_status = 'verifying', current_step = 8, deployment_url = ?,
+                 step_results_json = ?, updated_at = ?
              WHERE id = ? AND organization_id = ? AND active_operation_lock = ? AND lifecycle_status IN ('deploying', 'verifying')`
           )
-            .bind(resolvedUrl, existingHealth.id, JSON.stringify(stepResults), now, now, instId, orgId, lockId)
+            .bind(resolvedUrl, JSON.stringify(stepResults), now, instId, orgId, lockId)
             .run();
-          if (Number(upd.meta?.changes ?? 0) === 1) {
-            await env.DB.prepare(
-              `DELETE FROM application_installation_secrets WHERE organization_id = ? AND installation_id = ?`
-            )
-              .bind(orgId, instId)
-              .run();
-            await recordInstallationEvent(env, {
-              organizationId: orgId,
+
+          if (Number(verStartUpd.meta?.changes ?? 0) === 1) {
+            await runPostDeployVerificationStep(env, {
+              auth: { userId: actorUserId, organizationId: orgId },
               installationId: instId,
-              eventType: 'installation.completed',
-              fromStatus: freshStatus,
-              toStatus: 'installed',
-              stepNumber: 8,
-              status: 'success',
-              summary: `Application installed and verified live at ${existingHealth.target_url}.`,
-              details: { healthCheckId: existingHealth.id },
-              actorUserId: options?.actorUserId ?? (freshRow.confirmed_by ? String(freshRow.confirmed_by) : null),
+              projectId,
+              resolvedUrl,
+              skipHealthCheck: config.skipHealthCheck,
+              stepResults,
+              lockId,
             });
           }
-        } else {
-          const msg =
-            redactSecrets(existingHealth.error_message || '') ||
-            `Worker deployed, but live health verification returned "${existingHealth.check_status}".`;
-          stepResults.verifyStep = {
-            status: 'failed',
-            summary: msg,
-            updatedAt: existingHealth.checked_at,
-            details: { healthCheckId: existingHealth.id, checkStatus: existingHealth.check_status },
-          };
-          await env.DB.prepare(
-            `UPDATE application_installations
-             SET lifecycle_status = 'partially_installed', current_step = 8, deployment_url = ?, health_check_id = ?,
-                 step_results_json = ?, last_error_code = 'HEALTH_CHECK_FAILED', last_error_message = ?,
-                 last_error_guidance_json = ?, updated_at = ?
-             WHERE id = ? AND organization_id = ? AND active_operation_lock = ? AND lifecycle_status IN ('deploying', 'verifying')`
-          )
-            .bind(
-              resolvedUrl,
-              existingHealth.id,
-              JSON.stringify(stepResults),
-              msg,
-              JSON.stringify(['Inspect Website Health & Diagnostics and re-run verification once DNS or Worker responses stabilize.']),
-              now,
-              instId,
-              orgId,
-              lockId
-            )
-            .run();
         }
-      } else if (projectId && options?.canAutoVerify) {
-        const configRaw = safeJsonParse<Partial<InstallationConfigState>>(freshRow.config_json, {});
-        const config = normalizeConfigState(configRaw);
-        const actorUserId = options.actorUserId || String(freshRow.confirmed_by || freshRow.updated_by || freshRow.created_by || orgId);
-        await env.DB.prepare(
-          `UPDATE application_installations
-           SET lifecycle_status = 'verifying', current_step = 8, deployment_url = ?,
-               step_results_json = ?, updated_at = ?
-           WHERE id = ? AND organization_id = ? AND active_operation_lock = ? AND lifecycle_status IN ('deploying', 'verifying')`
-        )
-          .bind(resolvedUrl, JSON.stringify(stepResults), now, instId, orgId, lockId)
-          .run();
 
-        await runPostDeployVerificationStep(env, {
-          auth: { userId: actorUserId, organizationId: orgId },
-          installationId: instId,
-          projectId,
-          resolvedUrl,
-          skipHealthCheck: config.skipHealthCheck,
-          stepResults,
-          lockId,
-        });
+        const refreshed = await env.DB.prepare(
+          `SELECT * FROM application_installations WHERE id = ? AND organization_id = ?`
+        )
+          .bind(instId, orgId)
+          .first<Record<string, unknown>>();
+        return refreshed || freshRow;
       }
 
-      const refreshed = await env.DB.prepare(
+      return freshRow;
+    });
+  } catch (err) {
+    if (
+      err instanceof InstallationServiceError &&
+      ['INSTALLATION_IN_PROGRESS', 'INSTALLATION_LOCK_LOST'].includes(err.code)
+    ) {
+      const current = await env.DB.prepare(
         `SELECT * FROM application_installations WHERE id = ? AND organization_id = ?`
       )
         .bind(instId, orgId)
         .first<Record<string, unknown>>();
-      return refreshed || freshRow;
+      return current || row;
     }
-
-    return freshRow;
-  } finally {
-    await releaseInstallationLock(env, orgId, instId, lockId);
+    throw err;
   }
 }
 
@@ -1023,48 +1183,58 @@ async function reconcileAndRecoverLocked(
     }
 
     if (dep && (dep.status === 'Failed' || dep.status === 'Cancelled')) {
-      const safeErr = redactSecrets(dep.error_message || `Deployment ${dep.status.toLowerCase()}.`);
-      const nextStatus: InstallationLifecycleStatus = projectId ? 'partially_installed' : 'failed';
-      delete stepResults.pendingDeployBatchKey;
-      stepResults.deployStep = {
-        status: 'failed',
-        summary: safeErr,
-        updatedAt: now,
-        details: { deploymentId: dep.id, deploymentStatus: dep.status },
-      };
-      const guidance = translateTechnicalError(safeErr)?.recoverySteps || [
-        'Inspect deployment logs and fix any account permissions or binding issues before retrying.',
-      ];
-      await env.DB.prepare(
-        `UPDATE application_installations
-         SET lifecycle_status = ?, step_results_json = ?, last_error_code = ?, last_error_message = ?,
-             last_error_guidance_json = ?, updated_at = ?
-         WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
-      )
-        .bind(
-          nextStatus,
-          JSON.stringify(stepResults),
-          dep.status === 'Cancelled' ? 'DEPLOYMENT_CANCELLED' : 'DEPLOYMENT_FAILED',
-          safeErr,
-          JSON.stringify(guidance),
-          now,
-          instId,
-          organizationId,
-          lockId
+      const knownSecrets = await loadInstallationKnownSecrets(env, organizationId, instId, projectId);
+      try {
+        const safeErr = redactKnownSecrets(
+          dep.error_message || `Deployment ${dep.status.toLowerCase()}.`,
+          knownSecrets
+        );
+        const nextStatus: InstallationLifecycleStatus = projectId ? 'partially_installed' : 'failed';
+        delete stepResults.pendingDeployBatchKey;
+        stepResults.deployStep = {
+          status: 'failed',
+          summary: safeErr,
+          updatedAt: now,
+          details: { deploymentId: dep.id, deploymentStatus: dep.status },
+        };
+        const guidance = translateTechnicalError(safeErr)?.recoverySteps || [
+          'Inspect deployment logs and fix any account permissions or binding issues before retrying.',
+        ];
+        const failUpd = await env.DB.prepare(
+          `UPDATE application_installations
+           SET lifecycle_status = ?, step_results_json = ?, last_error_code = ?, last_error_message = ?,
+               last_error_guidance_json = ?, updated_at = ?
+           WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
         )
-        .run();
-      await recordInstallationEvent(env, {
-        organizationId,
-        installationId: instId,
-        eventType: 'deployment.failed',
-        fromStatus: status,
-        toStatus: nextStatus,
-        stepNumber: 7,
-        status: 'error',
-        summary: safeErr,
-        details: { deploymentId: dep.id },
-        actorUserId: options?.actorUserId ?? null,
-      });
+          .bind(
+            nextStatus,
+            JSON.stringify(stepResults),
+            dep.status === 'Cancelled' ? 'DEPLOYMENT_CANCELLED' : 'DEPLOYMENT_FAILED',
+            safeErr,
+            JSON.stringify(guidance),
+            now,
+            instId,
+            organizationId,
+            lockId
+          )
+          .run();
+        assertLockUpdateApplied(failUpd);
+        await recordInstallationEvent(env, {
+          organizationId,
+          installationId: instId,
+          eventType: 'deployment.failed',
+          fromStatus: status,
+          toStatus: nextStatus,
+          stepNumber: 7,
+          status: 'error',
+          summary: safeErr,
+          details: { deploymentId: dep.id },
+          actorUserId: options?.actorUserId ?? null,
+          knownSecrets,
+        });
+      } finally {
+        knownSecrets.length = 0;
+      }
       const refreshed = await env.DB.prepare(
         `SELECT * FROM application_installations WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
       )
@@ -1133,28 +1303,29 @@ async function reconcileAndRecoverLocked(
         )
           .bind(resolvedUrl, existingHealth.id, JSON.stringify(stepResults), now, now, instId, organizationId, lockId)
           .run();
-        if (Number(upd.meta?.changes ?? 0) === 1) {
-          await env.DB.prepare(
-            `DELETE FROM application_installation_secrets WHERE organization_id = ? AND installation_id = ?`
-          )
-            .bind(organizationId, instId)
-            .run();
-          await recordInstallationEvent(env, {
-            organizationId,
-            installationId: instId,
-            eventType: 'installation.completed',
-            fromStatus: status,
-            toStatus: 'installed',
-            stepNumber: 8,
-            status: 'success',
-            summary: `Application installed and verified live at ${existingHealth.target_url}.`,
-            details: { healthCheckId: existingHealth.id },
-            actorUserId: options?.actorUserId ?? null,
-          });
-        }
+        assertLockUpdateApplied(upd);
+        await env.DB.prepare(
+          `DELETE FROM application_installation_secrets WHERE organization_id = ? AND installation_id = ?`
+        )
+          .bind(organizationId, instId)
+          .run();
+        await recordInstallationEvent(env, {
+          organizationId,
+          installationId: instId,
+          eventType: 'installation.completed',
+          fromStatus: status,
+          toStatus: 'installed',
+          stepNumber: 8,
+          status: 'success',
+          summary: `Application installed and verified live at ${existingHealth.target_url}.`,
+          details: { healthCheckId: existingHealth.id },
+          actorUserId: options?.actorUserId ?? null,
+        });
       } else {
         const msg = existingHealth
-          ? redactSecrets(existingHealth.error_message || '') ||
+          ? (existingHealth.error_message
+              ? await scrubInstallationText(env, existingHealth.error_message, organizationId, instId, projectId)
+              : '') ||
             `Worker deployed, but live health verification returned "${existingHealth.check_status}".`
           : 'Worker deployed cleanly; endpoint verification is ready to run.';
         if (existingHealth) {
@@ -1165,7 +1336,7 @@ async function reconcileAndRecoverLocked(
             details: { healthCheckId: existingHealth.id, checkStatus: existingHealth.check_status },
           };
         }
-        await env.DB.prepare(
+        const partialUpd = await env.DB.prepare(
           `UPDATE application_installations
            SET lifecycle_status = 'partially_installed', current_step = 8, deployment_url = ?,
                health_check_id = COALESCE(?, health_check_id),
@@ -1186,6 +1357,7 @@ async function reconcileAndRecoverLocked(
             lockId
           )
           .run();
+        assertLockUpdateApplied(partialUpd);
       }
       const refreshed = await env.DB.prepare(
         `SELECT * FROM application_installations WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
@@ -1210,7 +1382,7 @@ async function reconcileAndRecoverLocked(
     stepResults.deployStep = { ...stepResults.deployStep, status: 'failed', summary: recoveryMsg, updatedAt: now };
   }
 
-  await env.DB.prepare(
+  const recoverUpd = await env.DB.prepare(
     `UPDATE application_installations
      SET lifecycle_status = ?, step_results_json = ?, last_error_code = 'EXECUTION_INTERRUPTED',
          last_error_message = ?, last_error_guidance_json = ?, updated_at = ?
@@ -1227,6 +1399,7 @@ async function reconcileAndRecoverLocked(
       lockId
     )
     .run();
+  assertLockUpdateApplied(recoverUpd);
 
   await recordInstallationEvent(env, {
     organizationId,
@@ -1665,8 +1838,9 @@ export async function updateInstallationConfig(
     throw new InstallationServiceError('Guided installation session not found', 404, 'INSTALLATION_NOT_FOUND');
   }
 
-  const lockId = await acquireInstallationLock(env, auth.organizationId, installationId);
+  const submittedSecretPlaintexts = secretEntries.map(([, val]) => val);
   try {
+    await withInstallationLock(env, auth.organizationId, installationId, async (lockId) => {
     const initialExisting = await env.DB.prepare(
       `SELECT * FROM application_installations WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
     )
@@ -1774,6 +1948,10 @@ export async function updateInstallationConfig(
 
     const now = new Date().toISOString();
 
+    if (clearList.length > 0 || secretEntries.length > 0) {
+      await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
+    }
+
     if (clearList.length > 0) {
       for (const sName of clearList) {
         await env.DB.prepare(
@@ -1876,6 +2054,7 @@ export async function updateInstallationConfig(
       resetProvisioningRef = true;
       resetDeployRef = true;
       if (projectMode === 'create_new' && existing.project_id && prevAccountId) {
+        await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
         await env.DB.prepare(
           `DELETE FROM worker_bindings
            WHERE organization_id = ? AND project_id = ? AND cloudflare_account_id = ? AND environment_name = ?`
@@ -1923,7 +2102,9 @@ export async function updateInstallationConfig(
       updatedAt: now,
     };
 
-    await env.DB.prepare(
+    await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
+
+    const cfgUpd = await env.DB.prepare(
       `UPDATE application_installations
        SET project_mode = ?, project_id = ?, cloudflare_account_id = ?, environment_name = ?,
            target_script_name = ?, lifecycle_status = ?, current_step = ?, app_name = ?,
@@ -1967,6 +2148,7 @@ export async function updateInstallationConfig(
         lockId
       )
       .run();
+    assertLockUpdateApplied(cfgUpd);
 
     await recordInstallationEvent(env, {
       organizationId: auth.organizationId,
@@ -2001,9 +2183,22 @@ export async function updateInstallationConfig(
         nextStatus,
         secretsUpdatedKeys: secretEntries.map(([k]) => k),
       },
+      knownSecrets: submittedSecretPlaintexts,
     });
+  });
+  } catch (cfgErr) {
+    if (cfgErr instanceof InstallationServiceError) {
+      throw new InstallationServiceError(
+        redactKnownSecrets(cfgErr.message, submittedSecretPlaintexts),
+        cfgErr.status,
+        cfgErr.code,
+        cfgErr.details
+      );
+    }
+    const rawMsg = cfgErr instanceof Error ? cfgErr.message : 'Failed to update installation configuration.';
+    throw new Error(redactKnownSecrets(rawMsg, submittedSecretPlaintexts));
   } finally {
-    await releaseInstallationLock(env, auth.organizationId, installationId, lockId);
+    submittedSecretPlaintexts.length = 0;
   }
 
   return getInstallationDetail(env, auth.organizationId, installationId, {
@@ -2095,11 +2290,10 @@ export async function executeInstallation(
     throw new InstallationServiceError('Guided installation session not found', 404, 'INSTALLATION_NOT_FOUND');
   }
 
-  const lockId = await acquireInstallationLock(env, auth.organizationId, installationId);
   let shouldRunReturn = false;
   let immediateReturn: { idempotentReplay: boolean; detail: InstallationDetailResponse } | null = null;
 
-  try {
+  await withInstallationLock(env, auth.organizationId, installationId, async (lockId) => {
     const initialRow = await env.DB.prepare(
       `SELECT * FROM application_installations WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
     )
@@ -2198,7 +2392,7 @@ export async function executeInstallation(
       });
 
       if (!input.confirmationDigest || input.confirmationDigest !== livePlans.reviewSummary.confirmationDigest) {
-        await env.DB.prepare(
+        const digestUpd = await env.DB.prepare(
           `UPDATE application_installations
            SET resource_plan_json = ?, build_plan_json = ?, secret_names_status_json = ?,
                confirmation_digest = ?, updated_at = ?
@@ -2215,6 +2409,7 @@ export async function executeInstallation(
             lockId
           )
           .run();
+        assertLockUpdateApplied(digestUpd);
 
         throw new InstallationServiceError(
           'Installation review digest is outdated because template, resource, or configuration state changed. Refresh the review summary and confirm again.',
@@ -2324,9 +2519,11 @@ export async function executeInstallation(
       let projectId = inst.projectId;
       let finalSlug = livePlans.targetScriptName;
 
+      const knownSecretPlaintexts: string[] = [];
+
       try {
         // Record confirmation, latest execution/retry idempotency key, and active state atomically before side effects
-        await env.DB.prepare(
+        const startUpd = await env.DB.prepare(
           `UPDATE application_installations
            SET lifecycle_status = ?, confirmed_by = ?, confirmed_at = ?,
                idempotency_key = COALESCE(?, idempotency_key),
@@ -2346,6 +2543,7 @@ export async function executeInstallation(
             lockId
           )
           .run();
+        assertLockUpdateApplied(startUpd);
 
         await recordInstallationEvent(env, {
           organizationId: auth.organizationId,
@@ -2374,6 +2572,7 @@ export async function executeInstallation(
         }
 
         if (!projectId || stepResults.projectStep?.status !== 'completed') {
+          await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
           if (inst.projectMode === 'create_new' && !projectId) {
             projectId = generateUuid();
             const conflictSlug = await env.DB.prepare(
@@ -2414,13 +2613,14 @@ export async function executeInstallation(
               .run();
 
             // Persist project_id immediately so crash/retry never recreates an orphan project
-            await env.DB.prepare(
+            const projLinkUpd = await env.DB.prepare(
               `UPDATE application_installations
                SET project_id = ?, target_script_name = ?, updated_at = ?
                WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
             )
               .bind(projectId, finalSlug, now, installationId, auth.organizationId, lockId)
               .run();
+            assertLockUpdateApplied(projLinkUpd);
 
             // Starter files to R2 + D1 (idempotent upsert on project_id + file_path)
             const filesToWrite =
@@ -2563,6 +2763,7 @@ export async function executeInstallation(
             normalizedWrangler.vars[k] = v;
           }
 
+          await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
           await applyNormalizedWranglerConfig(env, {
             organizationId: auth.organizationId,
             projectId: projectId!,
@@ -2585,19 +2786,22 @@ export async function executeInstallation(
             details: { projectId, targetScriptName: finalSlug },
           };
 
-          await env.DB.prepare(
+          const projStepUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET project_id = ?, target_script_name = ?, step_results_json = ?, updated_at = ?
              WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
           )
             .bind(projectId, finalSlug, JSON.stringify(stepResults), now, installationId, auth.organizationId, lockId)
             .run();
+          assertLockUpdateApplied(projStepUpd);
         }
 
         // Step B: Transfer staged encrypted secrets into worker_bindings (decrypted strictly in memory)
         if (stagedSecretsRows.results.length > 0 && stepResults.secretsStep?.status !== 'completed') {
+          await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
           for (const sRow of stagedSecretsRows.results) {
             const plainVal = await decryptSecretWithEnv(sRow.encrypted_value, sRow.value_iv, env);
+            knownSecretPlaintexts.push(plainVal);
             await saveProjectBinding(env, {
               organizationId: auth.organizationId,
               projectId: projectId!,
@@ -2615,13 +2819,14 @@ export async function executeInstallation(
             updatedAt: new Date().toISOString(),
             details: { secretNames: stagedSecretsRows.results.map((s) => s.secret_name) },
           };
-          await env.DB.prepare(
+          const secStepUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET step_results_json = ?, updated_at = ?
              WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
           )
             .bind(JSON.stringify(stepResults), new Date().toISOString(), installationId, auth.organizationId, lockId)
             .run();
+          assertLockUpdateApplied(secStepUpd);
         } else if (stagedSecretsRows.results.length === 0 && !stepResults.secretsStep) {
           stepResults.secretsStep = {
             status: 'skipped',
@@ -2633,13 +2838,14 @@ export async function executeInstallation(
         // Step C: Provision missing supported Cloudflare resources (keyed per account so switching CF accounts works cleanly)
         let provisioningRunId = inst.provisioningRunId;
         if (willProvision && stepResults.provisioningStep?.status !== 'completed') {
-          await env.DB.prepare(
+          const provStartUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET lifecycle_status = 'provisioning', step_results_json = ?, updated_at = ?
              WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
           )
             .bind(JSON.stringify(stepResults), new Date().toISOString(), installationId, auth.organizationId, lockId)
             .run();
+          assertLockUpdateApplied(provStartUpd);
 
           const selectionOverrides: Record<string, ProvisioningSelectionOverride> = {};
           for (const r of livePlans.resourcePlan) {
@@ -2660,6 +2866,7 @@ export async function executeInstallation(
           }
 
           try {
+            await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
             const prov = await provisionMissingResources(env, {
               organizationId: auth.organizationId,
               userId: auth.userId,
@@ -2671,6 +2878,7 @@ export async function executeInstallation(
               idempotencyKey: `install-prov:${installationId}:${accountRow.id}`,
               selectionOverrides,
             });
+            await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
             provisioningRunId = prov.runId;
             stepResults.provisioningStep = {
               status: 'completed',
@@ -2683,45 +2891,64 @@ export async function executeInstallation(
               },
             };
           } catch (err) {
-            const safeErr = redactSecrets(err instanceof Error ? err.message : 'Resource provisioning failed');
-            const guidance = [
-              'Any resources created before this error remain tracked safely for idempotent retry.',
-              'Review Cloudflare account permissions or resource name collisions and retry the installation.',
-            ];
-            stepResults.provisioningStep = {
-              status: 'failed',
-              summary: safeErr,
-              updatedAt: new Date().toISOString(),
-            };
-            await env.DB.prepare(
-              `UPDATE application_installations
-               SET lifecycle_status = 'partially_installed', step_results_json = ?,
-                   last_error_code = 'PROVISIONING_FAILED', last_error_message = ?,
-                   last_error_guidance_json = ?, updated_at = ?
-               WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
-            )
-              .bind(
-                JSON.stringify(stepResults),
-                safeErr,
-                JSON.stringify(guidance),
-                new Date().toISOString(),
-                installationId,
-                auth.organizationId,
-                lockId
-              )
-              .run();
-
-            await recordInstallationEvent(env, {
-              organizationId: auth.organizationId,
+            if (err instanceof InstallationServiceError && err.code === 'INSTALLATION_LOCK_LOST') {
+              throw err;
+            }
+            const loadedSecrets = await loadInstallationKnownSecrets(
+              env,
+              auth.organizationId,
               installationId,
-              eventType: 'provisioning.failed',
-              fromStatus: 'provisioning',
-              toStatus: 'partially_installed',
-              stepNumber: 7,
-              status: 'error',
-              summary: safeErr,
-              actorUserId: auth.userId,
-            });
+              projectId
+            );
+            try {
+              const allSecrets = [...knownSecretPlaintexts, ...loadedSecrets];
+              const safeErr = redactKnownSecrets(
+                err instanceof Error ? err.message : 'Resource provisioning failed',
+                allSecrets
+              );
+              const guidance = [
+                'Any resources created before this error remain tracked safely for idempotent retry.',
+                'Review Cloudflare account permissions or resource name collisions and retry the installation.',
+              ];
+              stepResults.provisioningStep = {
+                status: 'failed',
+                summary: safeErr,
+                updatedAt: new Date().toISOString(),
+              };
+              const provFailUpd = await env.DB.prepare(
+                `UPDATE application_installations
+                 SET lifecycle_status = 'partially_installed', step_results_json = ?,
+                     last_error_code = 'PROVISIONING_FAILED', last_error_message = ?,
+                     last_error_guidance_json = ?, updated_at = ?
+                 WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
+              )
+                .bind(
+                  JSON.stringify(stepResults),
+                  safeErr,
+                  JSON.stringify(guidance),
+                  new Date().toISOString(),
+                  installationId,
+                  auth.organizationId,
+                  lockId
+                )
+                .run();
+              assertLockUpdateApplied(provFailUpd);
+
+              await recordInstallationEvent(env, {
+                organizationId: auth.organizationId,
+                installationId,
+                eventType: 'provisioning.failed',
+                fromStatus: 'provisioning',
+                toStatus: 'partially_installed',
+                stepNumber: 7,
+                status: 'error',
+                summary: safeErr,
+                actorUserId: auth.userId,
+                knownSecrets: allSecrets,
+              });
+            } finally {
+              loadedSecrets.length = 0;
+            }
 
             immediateReturn = {
               idempotentReplay: false,
@@ -2741,7 +2968,7 @@ export async function executeInstallation(
         }
 
         // Step D: Build check / runner invocation & immutable revision snapshot
-        await env.DB.prepare(
+        const buildEnterUpd = await env.DB.prepare(
           `UPDATE application_installations
            SET lifecycle_status = 'building', provisioning_run_id = ?, step_results_json = ?, updated_at = ?
            WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
@@ -2755,6 +2982,7 @@ export async function executeInstallation(
             lockId
           )
           .run();
+        assertLockUpdateApplied(buildEnterUpd);
 
         const projFilesRes = await env.DB.prepare(
           `SELECT file_path, content_text FROM project_files WHERE organization_id = ? AND project_id = ?`
@@ -2774,13 +3002,20 @@ export async function executeInstallation(
 
         let buildRunId = inst.buildRunId;
         if (liveManifest.blockers.length > 0) {
-          const msg = liveManifest.blockers.join(' ');
+          const msg = await scrubInstallationText(
+            env,
+            liveManifest.blockers.join(' '),
+            auth.organizationId,
+            installationId,
+            projectId,
+            knownSecretPlaintexts
+          );
           stepResults.buildStep = {
             status: 'blocked',
             summary: msg,
             updatedAt: new Date().toISOString(),
           };
-          await env.DB.prepare(
+          const buildBlkUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET lifecycle_status = 'partially_installed', step_results_json = ?,
                  last_error_code = 'BUILD_RUNNER_REQUIRED', last_error_message = ?,
@@ -2799,6 +3034,7 @@ export async function executeInstallation(
               lockId
             )
             .run();
+          assertLockUpdateApplied(buildBlkUpd);
 
           await recordInstallationEvent(env, {
             organizationId: auth.organizationId,
@@ -2838,6 +3074,7 @@ export async function executeInstallation(
           }
 
           if (!buildRunId) {
+            await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
             const buildIdemKey = sanitizeBatchIdempotencyKey(
               `install-build:${installationId}:${input.idempotencyKey || generateUuid().slice(0, 8)}`
             );
@@ -2850,20 +3087,28 @@ export async function executeInstallation(
               idempotencyKey: buildIdemKey,
               ipAddress,
             });
+            await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
             buildRunId = buildRes.run.id;
             if (
               buildRes.run.status === 'failed' ||
               buildRes.run.status === 'runner_unavailable' ||
               buildRes.run.status === 'cancelled'
             ) {
-              const msg = redactSecrets(buildRes.run.errorMessage || 'External build runner failed.');
+              const msg = await scrubInstallationText(
+                env,
+                buildRes.run.errorMessage || 'External build runner failed.',
+                auth.organizationId,
+                installationId,
+                projectId,
+                knownSecretPlaintexts
+              );
               stepResults.buildStep = {
                 status: 'failed',
                 summary: msg,
                 updatedAt: new Date().toISOString(),
                 details: { buildRunId },
               };
-              await env.DB.prepare(
+              const buildFailUpd = await env.DB.prepare(
                 `UPDATE application_installations
                  SET lifecycle_status = 'partially_installed', build_run_id = ?, step_results_json = ?,
                      last_error_code = 'BUILD_FAILED', last_error_message = ?,
@@ -2883,6 +3128,7 @@ export async function executeInstallation(
                   lockId
                 )
                 .run();
+              assertLockUpdateApplied(buildFailUpd);
 
               await recordInstallationEvent(env, {
                 organizationId: auth.organizationId,
@@ -2930,6 +3176,7 @@ export async function executeInstallation(
 
         let revisionId = inst.revisionId;
         if (!revisionId && blueprint.deploymentSettings.autoCreateInitialRevision !== false) {
+          await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
           const snap = await createProjectRevisionSnapshot(env, {
             organizationId: auth.organizationId,
             projectId: projectId!,
@@ -2946,7 +3193,7 @@ export async function executeInstallation(
             summary: 'Immediate deployment disabled; project, files, and configuration saved.',
             updatedAt: new Date().toISOString(),
           };
-          await env.DB.prepare(
+          const stageUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET lifecycle_status = 'partially_installed', build_run_id = ?, revision_id = ?,
                  step_results_json = ?, current_step = 7, updated_at = ?
@@ -2962,6 +3209,7 @@ export async function executeInstallation(
               lockId
             )
             .run();
+          assertLockUpdateApplied(stageUpd);
 
           await recordInstallationEvent(env, {
             organizationId: auth.organizationId,
@@ -2986,7 +3234,7 @@ export async function executeInstallation(
         }
 
         // Step E: Deploy via existing ClareOS Deployment Engine
-        await env.DB.prepare(
+        const deployEnterUpd = await env.DB.prepare(
           `UPDATE application_installations
            SET lifecycle_status = 'deploying', build_run_id = ?, revision_id = ?,
                step_results_json = ?, updated_at = ?
@@ -3002,6 +3250,9 @@ export async function executeInstallation(
             lockId
           )
           .run();
+        assertLockUpdateApplied(deployEnterUpd);
+
+        await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
 
         const preflight = await runDeploymentPreflight(env, {
           organizationId: auth.organizationId,
@@ -3013,9 +3264,16 @@ export async function executeInstallation(
 
         if (!preflight.ready) {
           const failedChecks = preflight.checks.filter((c) => c.status === 'fail').map((c) => c.detail);
-          const msg = redactSecrets(failedChecks.join(' ') || 'Deployment preflight checks failed.');
+          const msg = await scrubInstallationText(
+            env,
+            failedChecks.join(' ') || 'Deployment preflight checks failed.',
+            auth.organizationId,
+            installationId,
+            projectId,
+            knownSecretPlaintexts
+          );
           stepResults.deployStep = { status: 'failed', summary: msg, updatedAt: new Date().toISOString() };
-          await env.DB.prepare(
+          const pfFailUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET lifecycle_status = 'partially_installed', step_results_json = ?,
                  last_error_code = 'PREFLIGHT_FAILED', last_error_message = ?,
@@ -3032,6 +3290,7 @@ export async function executeInstallation(
               lockId
             )
             .run();
+          assertLockUpdateApplied(pfFailUpd);
 
           await recordInstallationEvent(env, {
             organizationId: auth.organizationId,
@@ -3090,13 +3349,51 @@ export async function executeInstallation(
             updatedAt: new Date().toISOString(),
             details: { pendingBatchKey: batchKey },
           };
-          await env.DB.prepare(
+          const batchPrepUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET step_results_json = ?, updated_at = ?
              WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
           )
             .bind(JSON.stringify(stepResults), new Date().toISOString(), installationId, auth.organizationId, lockId)
             .run();
+          assertLockUpdateApplied(batchPrepUpd);
+
+          // Revalidate lock ownership, template provenance/checksum, and account status immediately before remote deployment submission
+          await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
+          const preDeployVerified = await verifyTemplateForInstallation(env, {
+            organizationId: auth.organizationId,
+            templateId: verified.template.id,
+            versionId: verified.version.id,
+          });
+          if (!preDeployVerified.installability.installable) {
+            throw new InstallationServiceError(
+              preDeployVerified.installability.blockers.join(' '),
+              409,
+              'TEMPLATE_TRUST_FAILED',
+              { blockers: preDeployVerified.installability.blockers }
+            );
+          }
+          if (preDeployVerified.version.checksumSha256 !== inst.templateChecksumSha256) {
+            throw new InstallationServiceError(
+              'Template version checksum changed before deployment. Restart installation to review the updated template.',
+              409,
+              'TEMPLATE_CHECKSUM_CHANGED'
+            );
+          }
+          const latestAcct = await env.DB.prepare(
+            `SELECT status, account_name FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+          )
+            .bind(accountRow.id, auth.organizationId)
+            .first<{ status: string; account_name: string }>();
+          if (!latestAcct || latestAcct.status !== 'connected') {
+            throw new InstallationServiceError(
+              latestAcct
+                ? `Selected Cloudflare account "${latestAcct.account_name}" is ${latestAcct.status}.`
+                : 'Selected Cloudflare account was not found.',
+              409,
+              'ACCOUNT_NOT_CONNECTED'
+            );
+          }
 
           const batch = await createDeploymentBatch(env, {
             organizationId: auth.organizationId,
@@ -3113,13 +3410,14 @@ export async function executeInstallation(
           deploymentId = batch.deploymentIds[0] || null;
 
           // Record deployment reference cleanly right away
-          await env.DB.prepare(
+          const depLinkUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET deployment_batch_id = ?, deployment_id = ?, updated_at = ?
              WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
           )
             .bind(batchId, deploymentId, new Date().toISOString(), installationId, auth.organizationId, lockId)
             .run();
+          assertLockUpdateApplied(depLinkUpd);
 
           depRow = deploymentId
             ? await env.DB.prepare(
@@ -3144,13 +3442,14 @@ export async function executeInstallation(
             updatedAt: new Date().toISOString(),
             details: { batchId, deploymentId },
           };
-          await env.DB.prepare(
+          const depQueueUpd = await env.DB.prepare(
             `UPDATE application_installations
              SET lifecycle_status = 'deploying', step_results_json = ?, current_step = 7, updated_at = ?
              WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
           )
             .bind(JSON.stringify(stepResults), new Date().toISOString(), installationId, auth.organizationId, lockId)
             .run();
+          assertLockUpdateApplied(depQueueUpd);
           await recordInstallationEvent(env, {
             organizationId: auth.organizationId,
             installationId,
@@ -3185,54 +3484,71 @@ export async function executeInstallation(
         }
 
         if (depRow.status !== 'Success') {
-          const safeErr = redactSecrets(depRow.error_message || `Deployment finished with status "${depRow.status}".`);
-          const guidance = translateTechnicalError(safeErr)?.recoverySteps || ['Inspect deployment logs and retry.'];
-          stepResults.deployStep = {
-            status: 'failed',
-            summary: safeErr,
-            updatedAt: new Date().toISOString(),
-            details: { batchId, deploymentId, status: depRow.status },
-          };
-          await env.DB.prepare(
-            `UPDATE application_installations
-             SET lifecycle_status = 'partially_installed', step_results_json = ?,
-                 last_error_code = 'DEPLOYMENT_FAILED', last_error_message = ?,
-                 last_error_guidance_json = ?, updated_at = ?
-             WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
-          )
-            .bind(
-              JSON.stringify(stepResults),
-              safeErr,
-              JSON.stringify(guidance),
-              new Date().toISOString(),
-              installationId,
-              auth.organizationId,
-              lockId
-            )
-            .run();
-
-          await recordInstallationEvent(env, {
-            organizationId: auth.organizationId,
+          const loadedSecrets = await loadInstallationKnownSecrets(
+            env,
+            auth.organizationId,
             installationId,
-            eventType: 'deployment.failed',
-            fromStatus: 'deploying',
-            toStatus: 'partially_installed',
-            stepNumber: 7,
-            status: 'error',
-            summary: safeErr,
-            actorUserId: auth.userId,
-          });
+            projectId
+          );
+          try {
+            const allSecrets = [...knownSecretPlaintexts, ...loadedSecrets];
+            const safeErr = redactKnownSecrets(
+              depRow.error_message || `Deployment finished with status "${depRow.status}".`,
+              allSecrets
+            );
+            const guidance = translateTechnicalError(safeErr)?.recoverySteps || ['Inspect deployment logs and retry.'];
+            stepResults.deployStep = {
+              status: 'failed',
+              summary: safeErr,
+              updatedAt: new Date().toISOString(),
+              details: { batchId, deploymentId, status: depRow.status },
+            };
+            const depFailUpd = await env.DB.prepare(
+              `UPDATE application_installations
+               SET lifecycle_status = 'partially_installed', step_results_json = ?,
+                   last_error_code = 'DEPLOYMENT_FAILED', last_error_message = ?,
+                   last_error_guidance_json = ?, updated_at = ?
+               WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
+            )
+              .bind(
+                JSON.stringify(stepResults),
+                safeErr,
+                JSON.stringify(guidance),
+                new Date().toISOString(),
+                installationId,
+                auth.organizationId,
+                lockId
+              )
+              .run();
+            assertLockUpdateApplied(depFailUpd);
 
-          await recordAuditLog(env, {
-            organizationId: auth.organizationId,
-            actorUserId: auth.userId,
-            action: 'installation.partially_installed',
-            resourceType: 'application_installation',
-            resourceId: installationId,
-            status: 'failure',
-            ipAddress,
-            details: { projectId, deploymentId, reason: 'deployment_failed' },
-          });
+            await recordInstallationEvent(env, {
+              organizationId: auth.organizationId,
+              installationId,
+              eventType: 'deployment.failed',
+              fromStatus: 'deploying',
+              toStatus: 'partially_installed',
+              stepNumber: 7,
+              status: 'error',
+              summary: safeErr,
+              actorUserId: auth.userId,
+              knownSecrets: allSecrets,
+            });
+
+            await recordAuditLog(env, {
+              organizationId: auth.organizationId,
+              actorUserId: auth.userId,
+              action: 'installation.partially_installed',
+              resourceType: 'application_installation',
+              resourceId: installationId,
+              status: 'failure',
+              ipAddress,
+              details: { projectId, deploymentId, reason: 'deployment_failed' },
+              knownSecrets: allSecrets,
+            });
+          } finally {
+            loadedSecrets.length = 0;
+          }
 
           immediateReturn = {
             idempotentReplay: false,
@@ -3258,13 +3574,14 @@ export async function executeInstallation(
           details: { batchId, deploymentId, deploymentUrl: resolvedUrl },
         };
 
-        await env.DB.prepare(
+        const verifyEnterUpd = await env.DB.prepare(
           `UPDATE application_installations
            SET lifecycle_status = 'verifying', current_step = 8, deployment_url = ?, step_results_json = ?, updated_at = ?
            WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
         )
           .bind(resolvedUrl, JSON.stringify(stepResults), new Date().toISOString(), installationId, auth.organizationId, lockId)
           .run();
+        assertLockUpdateApplied(verifyEnterUpd);
 
         await runPostDeployVerificationStep(env, {
           auth,
@@ -3280,52 +3597,69 @@ export async function executeInstallation(
         if (
           execErr instanceof InstallationServiceError &&
           execErr.status === 409 &&
-          ['DEPLOYMENT_IN_PROGRESS', 'INSTALLATION_IN_PROGRESS'].includes(execErr.code)
+          ['DEPLOYMENT_IN_PROGRESS', 'INSTALLATION_IN_PROGRESS', 'INSTALLATION_LOCK_LOST'].includes(execErr.code)
         ) {
           throw execErr;
         }
-        const safeErr = redactSecrets(execErr instanceof Error ? execErr.message : 'Installation execution failed unexpectedly.');
-        const errStatus: InstallationLifecycleStatus = projectId ? 'partially_installed' : 'failed';
-        await env.DB.prepare(
-          `UPDATE application_installations
-           SET lifecycle_status = ?, last_error_code = ?, last_error_message = ?,
-               last_error_guidance_json = ?, step_results_json = ?, updated_at = ?
-           WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
-        )
-          .bind(
-            errStatus,
-            execErr instanceof InstallationServiceError ? execErr.code : 'EXECUTION_FAILED',
-            safeErr,
-            JSON.stringify(['Inspect installation step details and safely retry installation.']),
-            JSON.stringify(stepResults),
-            new Date().toISOString(),
-            installationId,
-            auth.organizationId,
-            lockId
-          )
-          .run()
-          .catch(() => undefined);
-
-        await recordInstallationEvent(env, {
-          organizationId: auth.organizationId,
+        const loadedSecrets = await loadInstallationKnownSecrets(
+          env,
+          auth.organizationId,
           installationId,
-          eventType: 'installation.execution_failed',
-          fromStatus: initialActiveStatus,
-          toStatus: errStatus,
-          stepNumber: 7,
-          status: 'error',
-          summary: safeErr,
-          actorUserId: auth.userId,
-        }).catch(() => undefined);
+          projectId
+        );
+        try {
+          const allSecrets = [...knownSecretPlaintexts, ...loadedSecrets];
+          const safeErr = redactKnownSecrets(
+            execErr instanceof Error ? execErr.message : 'Installation execution failed unexpectedly.',
+            allSecrets
+          );
+          const errStatus: InstallationLifecycleStatus = projectId ? 'partially_installed' : 'failed';
+          const errUpd = await env.DB.prepare(
+            `UPDATE application_installations
+             SET lifecycle_status = ?, last_error_code = ?, last_error_message = ?,
+                 last_error_guidance_json = ?, step_results_json = ?, updated_at = ?
+             WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
+          )
+            .bind(
+              errStatus,
+              execErr instanceof InstallationServiceError ? execErr.code : 'EXECUTION_FAILED',
+              safeErr,
+              JSON.stringify(['Inspect installation step details and safely retry installation.']),
+              JSON.stringify(stepResults),
+              new Date().toISOString(),
+              installationId,
+              auth.organizationId,
+              lockId
+            )
+            .run()
+            .catch(() => null);
 
-        if (execErr instanceof InstallationServiceError && execErr.status >= 400 && execErr.status < 500) {
-          throw execErr;
+          if (Number(errUpd?.meta?.changes ?? 0) === 1) {
+            await recordInstallationEvent(env, {
+              organizationId: auth.organizationId,
+              installationId,
+              eventType: 'installation.execution_failed',
+              fromStatus: initialActiveStatus,
+              toStatus: errStatus,
+              stepNumber: 7,
+              status: 'error',
+              summary: safeErr,
+              actorUserId: auth.userId,
+              knownSecrets: allSecrets,
+            }).catch(() => undefined);
+          }
+
+          if (execErr instanceof InstallationServiceError && execErr.status >= 400 && execErr.status < 500) {
+            throw new InstallationServiceError(safeErr, execErr.status, execErr.code, execErr.details);
+          }
+        } finally {
+          loadedSecrets.length = 0;
         }
+      } finally {
+        knownSecretPlaintexts.length = 0;
       }
     }
-  } finally {
-    await releaseInstallationLock(env, auth.organizationId, installationId, lockId);
-  }
+  });
 
   if (immediateReturn) {
     return immediateReturn;
@@ -3364,7 +3698,7 @@ async function runPostDeployVerificationStep(
       summary: msg,
       updatedAt: now,
     };
-    await env.DB.prepare(
+    const skipUpd = await env.DB.prepare(
       `UPDATE application_installations
        SET lifecycle_status = 'partially_installed', current_step = 8, deployment_url = COALESCE(?, deployment_url),
            step_results_json = ?, last_error_code = 'VERIFICATION_SKIPPED', last_error_message = ?,
@@ -3383,6 +3717,7 @@ async function runPostDeployVerificationStep(
         ])
       )
       .run();
+    if (params.lockId) assertLockUpdateApplied(skipUpd);
     await recordInstallationEvent(env, {
       organizationId: auth.organizationId,
       installationId,
@@ -3398,6 +3733,9 @@ async function runPostDeployVerificationStep(
   }
 
   try {
+    if (params.lockId) {
+      await assertInstallationLockHeld(env, auth.organizationId, installationId, params.lockId);
+    }
     const checkRes = await runApplicationHealthCheck(env, {
       organizationId: auth.organizationId,
       projectId,
@@ -3437,6 +3775,7 @@ async function runPostDeployVerificationStep(
           ])
         )
         .run();
+      if (params.lockId) assertLockUpdateApplied(upd);
 
       if (Number(upd.meta?.changes ?? 0) === 1) {
         // Scrub staged secrets once installation has reached terminal 'installed'
@@ -3472,7 +3811,9 @@ async function runPostDeployVerificationStep(
       }
     } else {
       const msg =
-        redactSecrets(checkRes.check.errorMessage || '') ||
+        (checkRes.check.errorMessage
+          ? await scrubInstallationText(env, checkRes.check.errorMessage, auth.organizationId, installationId, projectId)
+          : '') ||
         `Worker deployed, but live verification reported "${checkRes.check.checkStatus}" (HTTP ${checkRes.check.httpStatus ?? 'N/A'}).`;
       stepResults.verifyStep = {
         status: 'failed',
@@ -3480,7 +3821,7 @@ async function runPostDeployVerificationStep(
         updatedAt: checkRes.check.checkedAt,
         details: { healthCheckId: checkRes.check.id, checkStatus: checkRes.check.checkStatus },
       };
-      await env.DB.prepare(
+      const verFailUpd = await env.DB.prepare(
         `UPDATE application_installations
          SET lifecycle_status = 'partially_installed', current_step = 8, deployment_url = ?, health_check_id = ?,
              step_results_json = ?, last_error_code = 'HEALTH_CHECK_FAILED', last_error_message = ?,
@@ -3503,6 +3844,7 @@ async function runPostDeployVerificationStep(
           ])
         )
         .run();
+      if (params.lockId) assertLockUpdateApplied(verFailUpd);
 
       await recordInstallationEvent(env, {
         organizationId: auth.organizationId,
@@ -3518,13 +3860,22 @@ async function runPostDeployVerificationStep(
       });
     }
   } catch (err) {
-    const msg = redactSecrets(err instanceof Error ? err.message : 'Health verification could not run.');
+    if (err instanceof InstallationServiceError && err.code === 'INSTALLATION_LOCK_LOST') {
+      throw err;
+    }
+    const msg = await scrubInstallationText(
+      env,
+      err instanceof Error ? err.message : 'Health verification could not run.',
+      auth.organizationId,
+      installationId,
+      projectId
+    );
     stepResults.verifyStep = {
       status: 'warning',
       summary: msg,
       updatedAt: now,
     };
-    await env.DB.prepare(
+    const verErrUpd = await env.DB.prepare(
       `UPDATE application_installations
        SET lifecycle_status = 'partially_installed', current_step = 8, deployment_url = COALESCE(?, deployment_url),
            step_results_json = ?, last_error_code = 'VERIFICATION_UNAVAILABLE', last_error_message = ?,
@@ -3543,6 +3894,7 @@ async function runPostDeployVerificationStep(
         ])
       )
       .run();
+    if (params.lockId) assertLockUpdateApplied(verErrUpd);
 
     await recordInstallationEvent(env, {
       organizationId: auth.organizationId,
@@ -3574,8 +3926,7 @@ export async function verifyInstallationHealth(
     throw new InstallationServiceError('Guided installation session not found', 404, 'INSTALLATION_NOT_FOUND');
   }
 
-  const lockId = await acquireInstallationLock(env, auth.organizationId, installationId);
-  try {
+  await withInstallationLock(env, auth.organizationId, installationId, async (lockId) => {
     const detailBefore = await getInstallationDetailInternal(env, auth.organizationId, installationId, {
       skipRuntimeSync: true,
     });
@@ -3615,9 +3966,7 @@ export async function verifyInstallationHealth(
       targetUrlOverride: input?.targetUrl ?? null,
       lockId,
     });
-  } finally {
-    await releaseInstallationLock(env, auth.organizationId, installationId, lockId);
-  }
+  });
 
   return getInstallationDetail(env, auth.organizationId, installationId, {
     canAutoVerify: canCallerAutoVerify(auth),
@@ -3800,6 +4149,50 @@ export async function retryInstallation(
     }
   }
 
+  // Revalidate authorization, template provenance/checksum, and account status BEFORE modifying installation state
+  if (!hasPermission(auth, 'projects.write') || !hasDelegatedAccessLevel(auth, ['infrastructure', 'deployments', 'admin'])) {
+    throw new InstallationServiceError('Forbidden: missing projects.write permission', 403, 'FORBIDDEN');
+  }
+  if (!inst.templateId || !inst.templateVersionId) {
+    throw new InstallationServiceError('Source template reference missing; cannot verify installation.', 409, 'TEMPLATE_MISSING');
+  }
+  const preRetryVerified = await verifyTemplateForInstallation(env, {
+    organizationId: auth.organizationId,
+    templateId: inst.templateId,
+    versionId: inst.templateVersionId,
+  });
+  if (!preRetryVerified.installability.installable) {
+    throw new InstallationServiceError(
+      preRetryVerified.installability.blockers.join(' '),
+      409,
+      'TEMPLATE_TRUST_FAILED',
+      { blockers: preRetryVerified.installability.blockers }
+    );
+  }
+  if (preRetryVerified.version.checksumSha256 !== inst.templateChecksumSha256) {
+    throw new InstallationServiceError(
+      'Template version checksum changed since this installation session started. Restart installation to review the updated template.',
+      409,
+      'TEMPLATE_CHECKSUM_CHANGED'
+    );
+  }
+  if (inst.cloudflareAccountId) {
+    const retryAcct = await env.DB.prepare(
+      `SELECT account_name, status FROM cloudflare_accounts WHERE id = ? AND organization_id = ?`
+    )
+      .bind(inst.cloudflareAccountId, auth.organizationId)
+      .first<{ account_name: string; status: string }>();
+    if (!retryAcct || retryAcct.status !== 'connected') {
+      throw new InstallationServiceError(
+        retryAcct
+          ? `Selected Cloudflare account "${retryAcct.account_name}" is ${retryAcct.status}.`
+          : 'Selected Cloudflare account was not found.',
+        409,
+        'ACCOUNT_NOT_CONNECTED'
+      );
+    }
+  }
+
   // Ensure config has deployNow = true when retrying a partial installation unless secrets are still missing
   if (!inst.config.deployNow) {
     const missingRequired = inst.secretsStatus.some((s) => s.required && !s.provided);
@@ -3814,11 +4207,10 @@ export async function retryInstallation(
     }
   }
 
-  const lockId = await acquireInstallationLock(env, auth.organizationId, installationId);
   let digestForRetry = input?.confirmationDigest || '';
   let fallbackKey = 'retry-0';
 
-  try {
+  await withInstallationLock(env, auth.organizationId, installationId, async (lockId) => {
     const initialRow = await env.DB.prepare(
       `SELECT * FROM application_installations WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
     )
@@ -3862,7 +4254,7 @@ export async function retryInstallation(
       ) {
         digestForRetry = livePlans.reviewSummary.confirmationDigest;
       }
-      await env.DB.prepare(
+      const retryPlanUpd = await env.DB.prepare(
         `UPDATE application_installations
          SET resource_plan_json = ?, build_plan_json = ?, secret_names_status_json = ?,
              confirmation_digest = ?, updated_at = ?
@@ -3879,10 +4271,9 @@ export async function retryInstallation(
           lockId
         )
         .run();
+      assertLockUpdateApplied(retryPlanUpd);
     }
-  } finally {
-    await releaseInstallationLock(env, auth.organizationId, installationId, lockId);
-  }
+  });
 
   if (!digestForRetry) {
     throw new InstallationServiceError('Review summary digest missing; open Review step first.', 409, 'CONFIRMATION_REQUIRED');
@@ -3919,8 +4310,8 @@ export async function cancelInstallation(
     throw new InstallationServiceError('Guided installation session not found', 404, 'INSTALLATION_NOT_FOUND');
   }
 
-  const lockId = await acquireInstallationLock(env, auth.organizationId, installationId);
-  try {
+  let earlyCancelledReturn: InstallationDetailResponse | null = null;
+  await withInstallationLock(env, auth.organizationId, installationId, async (lockId) => {
     const existing = await env.DB.prepare(
       `SELECT * FROM application_installations WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
     )
@@ -3936,82 +4327,114 @@ export async function cancelInstallation(
       throw new InstallationServiceError('Completed installations cannot be cancelled.', 409, 'ALREADY_INSTALLED');
     }
     if (currentStatus === 'cancelled') {
-      return getInstallationDetailInternal(env, auth.organizationId, installationId, { skipRuntimeSync: true });
+      earlyCancelledReturn = await getInstallationDetailInternal(env, auth.organizationId, installationId, {
+        skipRuntimeSync: true,
+      });
+      return;
     }
 
-    let cancelledDeploymentId: string | null = null;
-    if (existing.deployment_id) {
-      const dep = await env.DB.prepare(
-        `SELECT id, status FROM deployments WHERE id = ? AND organization_id = ?`
-      )
-        .bind(String(existing.deployment_id), auth.organizationId)
-        .first<{ id: string; status: string }>();
+    const cancelKnownSecrets = await loadInstallationKnownSecrets(
+      env,
+      auth.organizationId,
+      installationId,
+      existing.project_id ? String(existing.project_id) : null
+    );
+    try {
+      let cancelledDeploymentId: string | null = null;
+      if (existing.deployment_id) {
+        const dep = await env.DB.prepare(
+          `SELECT id, status FROM deployments WHERE id = ? AND organization_id = ?`
+        )
+          .bind(String(existing.deployment_id), auth.organizationId)
+          .first<{ id: string; status: string }>();
 
-      if (dep) {
-        if (dep.status === 'Validating' || dep.status === 'Running') {
-          throw new InstallationServiceError(
-            `Deployment "${dep.id}" is actively "${dep.status}" against Cloudflare and cannot be cancelled mid-upload.`,
-            409,
-            'DEPLOYMENT_ACTIVE_IN_FLIGHT'
-          );
-        }
-        if (['Draft', 'Queued', 'Retrying'].includes(dep.status)) {
-          try {
-            await cancelDeploymentJob(env, auth.organizationId, dep.id);
-            cancelledDeploymentId = dep.id;
-          } catch (cancelErr) {
+        if (dep) {
+          if (dep.status === 'Validating' || dep.status === 'Running') {
             throw new InstallationServiceError(
-              cancelErr instanceof Error ? cancelErr.message : 'Active deployment could not be cancelled.',
+              `Deployment "${dep.id}" is actively "${dep.status}" against Cloudflare and cannot be cancelled mid-upload.`,
               409,
               'DEPLOYMENT_ACTIVE_IN_FLIGHT'
             );
           }
+          if (['Draft', 'Queued', 'Retrying'].includes(dep.status)) {
+            await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
+            try {
+              await cancelDeploymentJob(env, auth.organizationId, dep.id);
+              cancelledDeploymentId = dep.id;
+            } catch (cancelErr) {
+              throw new InstallationServiceError(
+                redactKnownSecrets(
+                  cancelErr instanceof Error ? cancelErr.message : 'Active deployment could not be cancelled.',
+                  cancelKnownSecrets
+                ),
+                409,
+                'DEPLOYMENT_ACTIVE_IN_FLIGHT'
+              );
+            }
+          }
         }
       }
+
+      const now = new Date().toISOString();
+      const reason = redactKnownSecrets((input?.reason || 'Cancelled by operator').trim(), cancelKnownSecrets).slice(
+        0,
+        500
+      );
+
+      await assertInstallationLockHeld(env, auth.organizationId, installationId, lockId);
+
+      // Scrub staged encrypted secrets strictly under the held operation lock while preserving created project/CF resources
+      const batchRes = await env.DB.batch([
+        env.DB.prepare(
+          `DELETE FROM application_installation_secrets
+           WHERE organization_id = ? AND installation_id = ?
+             AND EXISTS (
+               SELECT 1 FROM application_installations
+               WHERE id = ? AND organization_id = ? AND active_operation_lock = ?
+             )`
+        ).bind(auth.organizationId, installationId, installationId, auth.organizationId, lockId),
+        env.DB.prepare(
+          `UPDATE application_installations
+           SET lifecycle_status = 'cancelled', cancelled_at = ?, last_error_message = ?,
+               updated_by = ?, updated_at = ?
+           WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
+        ).bind(now, reason, auth.userId, now, installationId, auth.organizationId, lockId),
+      ]);
+      assertLockUpdateApplied(batchRes[1] as { meta?: { changes?: number } } | undefined);
+
+      await recordInstallationEvent(env, {
+        organizationId: auth.organizationId,
+        installationId,
+        eventType: 'installation.cancelled',
+        fromStatus: currentStatus,
+        toStatus: 'cancelled',
+        status: 'warning',
+        summary: cancelledDeploymentId
+          ? `Installation cancelled: ${reason}. Pending deployment ${cancelledDeploymentId} was cancelled; any already created Cloudflare resources were left untouched.`
+          : `Installation cancelled: ${reason}. Already provisioned Cloudflare resources were left untouched.`,
+        details: { reason, cancelledDeploymentId },
+        actorUserId: auth.userId,
+        knownSecrets: cancelKnownSecrets,
+      });
+
+      await recordAuditLog(env, {
+        organizationId: auth.organizationId,
+        actorUserId: auth.userId,
+        action: 'installation.cancelled',
+        resourceType: 'application_installation',
+        resourceId: installationId,
+        status: 'success',
+        ipAddress,
+        details: { previousStatus: currentStatus, reason, cancelledDeploymentId },
+        knownSecrets: cancelKnownSecrets,
+      });
+    } finally {
+      cancelKnownSecrets.length = 0;
     }
+  });
 
-    const now = new Date().toISOString();
-    const reason = redactSecrets((input?.reason || 'Cancelled by operator').trim()).slice(0, 500);
-
-    // Scrub staged encrypted secrets cleanly while preserving any already-created project/shared CF resources intact
-    await env.DB.batch([
-      env.DB.prepare(
-        `DELETE FROM application_installation_secrets WHERE organization_id = ? AND installation_id = ?`
-      ).bind(auth.organizationId, installationId),
-      env.DB.prepare(
-        `UPDATE application_installations
-         SET lifecycle_status = 'cancelled', cancelled_at = ?, last_error_message = ?,
-             updated_by = ?, updated_at = ?
-         WHERE id = ? AND organization_id = ? AND active_operation_lock = ?`
-      ).bind(now, reason, auth.userId, now, installationId, auth.organizationId, lockId),
-    ]);
-
-    await recordInstallationEvent(env, {
-      organizationId: auth.organizationId,
-      installationId,
-      eventType: 'installation.cancelled',
-      fromStatus: currentStatus,
-      toStatus: 'cancelled',
-      status: 'warning',
-      summary: cancelledDeploymentId
-        ? `Installation cancelled: ${reason}. Pending deployment ${cancelledDeploymentId} was cancelled; any already created Cloudflare resources were left untouched.`
-        : `Installation cancelled: ${reason}. Already provisioned Cloudflare resources were left untouched.`,
-      details: { reason, cancelledDeploymentId },
-      actorUserId: auth.userId,
-    });
-
-    await recordAuditLog(env, {
-      organizationId: auth.organizationId,
-      actorUserId: auth.userId,
-      action: 'installation.cancelled',
-      resourceType: 'application_installation',
-      resourceId: installationId,
-      status: 'success',
-      ipAddress,
-      details: { previousStatus: currentStatus, reason, cancelledDeploymentId },
-    });
-  } finally {
-    await releaseInstallationLock(env, auth.organizationId, installationId, lockId);
+  if (earlyCancelledReturn) {
+    return earlyCancelledReturn;
   }
 
   return getInstallationDetail(env, auth.organizationId, installationId, {
